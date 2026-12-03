@@ -1015,7 +1015,7 @@ export const createCompetition = async (req, res, next) => {
     const imageValue =
       body.imageUrl !== undefined ? body.imageUrl : body.image;
 
-    const slug = generateCompetitionSlug(body.title, body.topic);
+    // const slug = generateCompetitionSlug(body.title, body.topic);
 
     const values = [
       body.title.trim(),
@@ -1212,7 +1212,7 @@ if (dateError) {
           : existing.is_active;
 
     const isActive = normalizeActive(activeInput, existing.is_active);
-    const slug = generateCompetitionSlug(title, topic, id);
+    // const slug = generateCompetitionSlug(title, topic, id);
 
     const values = [
       id,
