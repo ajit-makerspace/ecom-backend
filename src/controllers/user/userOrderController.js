@@ -1,6 +1,13 @@
 import db from '../../config/db.js';
 import { generateOrderNumber, getFiscalYearCode } from '../../utils/orderNumberGenerator.js';
 import emailService from '../../services/emailService.js';
+import {
+  OrderPricingError,
+  round2,
+  extractDeliveryPincode,
+  resolveValidatedOrderItems,
+  calculateAuthoritativeShippingFee,
+} from '../../services/orderPricingService.js';
 
 // Auto-migrate Razorpay & Delivery Date columns on orders table, and legacy order numbers
 async function ensureOrderColumns() {
@@ -49,9 +56,11 @@ ensureOrderColumns();
 
 // Customer Place Order Controller (Transactional SQL)
 export const placeOrder = async (req, res) => {
-  const client = await db.pool.connect();
+  let client;
+  let transactionStarted = false;
 
   try {
+    client = await db.pool.connect();
     const idempotencyKey =
       req.headers['x-idempotency-key'] ||
       req.body.idempotency_key ||
@@ -137,73 +146,37 @@ export const placeOrder = async (req, res) => {
       });
     }
 
+    // Compute authoritative shipping fee server-side before opening DB write locks
+    const precheck = await resolveValidatedOrderItems(db, items, {
+      lockForUpdate: false,
+      checkStock: true,
+      deductStock: false,
+    });
+    const deliveryPincode = extractDeliveryPincode({ ...req.body, zip: finalZip });
+    const shippingFee = await calculateAuthoritativeShippingFee({
+      queryable: db,
+      deliveryPincode,
+      totalWeightKg: precheck.totalWeightKg,
+      paymentMethod: finalPaymentMethod,
+    });
+
     await client.query('BEGIN');
+    transactionStarted = true;
 
-    // 1. Verify products & calculate verified totals from database
-    let subtotal = 0;
-    const validatedItems = [];
-
-    for (const item of items) {
-      const productId = item.productId || item.product?.id || item.id || item.product_id;
-      const qty = parseInt(item.quantity || 1, 10);
-
-      if (!productId || qty <= 0) continue;
-
-      const { rows } = await client.query(
-        'SELECT id, name, sku, price, image_url, stock FROM products WHERE id = $1 AND status = 1 FOR UPDATE',
-        [productId]
-      );
-
-      if (rows.length === 0) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          success: false,
-          message: `Product #${productId} is currently unavailable or out of stock.`,
-        });
+    // 1. Lock products, validate stock, and calculate verified totals from database
+    const { validatedItems: rawValidatedItems, subtotal } = await resolveValidatedOrderItems(
+      client,
+      items,
+      {
+        lockForUpdate: true,
+        checkStock: true,
+        deductStock: true,
       }
+    );
 
-      const prod = rows[0];
-      const currentStock = parseInt(prod.stock || 0, 10);
-      if (currentStock < qty) {
-        await client.query('ROLLBACK');
-        return res.status(409).json({
-          success: false,
-          message: `Insufficient stock for product "${prod.name}". Only ${currentStock} unit(s) available.`,
-        });
-      }
-
-      const itemPrice = parseFloat(prod.price || 0);
-      const lineTotal = itemPrice * qty;
-      subtotal += lineTotal;
-
-      validatedItems.push({
-        productId: prod.id,
-        name: prod.name,
-        sku: prod.sku,
-        image: prod.image_url,
-        price: itemPrice,
-        quantity: qty,
-        lineTotal,
-      });
-
-      // Update product stock safely
-      await client.query(
-        'UPDATE products SET stock = stock - $1, updated_at = NOW() WHERE id = $2',
-        [qty, prod.id]
-      );
-    }
-
-    if (validatedItems.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ success: false, message: 'No valid products in cart.' });
-    }
-
-    // Dynamic Shipping (Free Delivery threshold commented for now as requested)
-    const incomingShippingFee = parseFloat(req.body.shipping_fee ?? req.body.shippingFee ?? 50.0);
-    // const shippingFee = subtotal >= 1500 ? 0.00 : (isNaN(incomingShippingFee) ? 50.00 : Math.max(0, incomingShippingFee));
-    const shippingFee = isNaN(incomingShippingFee) ? 50.00 : Math.max(0, incomingShippingFee);
+    const validatedItems = rawValidatedItems.map(({ unitWeightKg, ...rest }) => rest);
     const tax = 0.00;
-    const totalAmount = subtotal + shippingFee + tax;
+    const totalAmount = round2(subtotal + shippingFee + tax);
 
     // Generate unique order number e.g. MSM26271001
     const orderNumber = await generateOrderNumber(client);
@@ -439,6 +412,7 @@ export const placeOrder = async (req, res) => {
     }
 
     await client.query('COMMIT');
+    transactionStarted = false;
 
     // Trigger Order Confirmation Email
     if (customerEmail) {
@@ -483,10 +457,17 @@ export const placeOrder = async (req, res) => {
       },
     });
   } catch (err) {
-    if (client) {
+    if (transactionStarted && client) {
       try {
         await client.query('ROLLBACK');
       } catch (rbErr) {}
+    }
+
+    if (err instanceof OrderPricingError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        message: err.message,
+      });
     }
 
     // Handle race condition: two identical clicks arrived simultaneously and hit the unique constraint
@@ -525,7 +506,9 @@ export const placeOrder = async (req, res) => {
     console.error('Place Order Transaction Error:', err);
     return res.status(500).json({ success: false, message: err.message || 'Failed to place order.' });
   } finally {
-    client.release();
+    if (client) {
+      client.release();
+    }
   }
 };
 
