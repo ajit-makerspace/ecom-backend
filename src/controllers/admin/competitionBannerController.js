@@ -1015,8 +1015,11 @@ export const createCompetition = async (req, res, next) => {
     const imageValue =
       body.imageUrl !== undefined ? body.imageUrl : body.image;
 
+    const slug = generateCompetitionSlug(body.title, body.topic);
+
     const values = [
       body.title.trim(),
+      slug,
       normalizeDate(body.competitionDate),
       normalizeDate(body.registrationStartDate),
       normalizeText(body.topic),
@@ -1040,6 +1043,7 @@ export const createCompetition = async (req, res, next) => {
     const result = await db.query(
       `INSERT INTO competitions (
         title,
+        slug,
         competition_date,
         registration_start_date,
         topic,
@@ -1051,7 +1055,7 @@ export const createCompetition = async (req, res, next) => {
         image_url,
         is_active
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
       RETURNING ${competitionColumns}`,
       values
     );
@@ -1208,10 +1212,12 @@ if (dateError) {
           : existing.is_active;
 
     const isActive = normalizeActive(activeInput, existing.is_active);
+    const slug = generateCompetitionSlug(title, topic, id);
 
     const values = [
       id,
       title,
+      slug,
       competitionDate,
       registrationStartDate,
       topic,
@@ -1236,16 +1242,17 @@ if (dateError) {
       `UPDATE competitions
        SET
          title = $2,
-         competition_date = $3,
-         registration_start_date = $4,
-         topic = $5,
-         advisor_organizer = $6,
-         competition_url = $7,
-         overview = $8,
-         objective = $9,
-         participants = $10,
-         image_url = $11,
-         is_active = $12,
+         slug = $3,
+         competition_date = $4,
+         registration_start_date = $5,
+         topic = $6,
+         advisor_organizer = $7,
+         competition_url = $8,
+         overview = $9,
+         objective = $10,
+         participants = $11,
+         image_url = $12,
+         is_active = $13,
          updated_at = NOW()
        WHERE id = $1
        RETURNING ${competitionColumns}`,
