@@ -99,6 +99,15 @@ const validateCompetitionDates = (competitionDate, registrationStartDate) => {
 
   return null;
 };
+const generateCompetitionSlug = (title, id) => {
+  const slug = String(title || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+
+  return `${slug}-${id}`;
+};
 
 /* -------------------------------------------------------
    GET /api/admin/competition-banners
@@ -239,6 +248,8 @@ typeof ctaLink === 'string'
         statusInt,
       ]
     );
+
+    
 
     await client.query('COMMIT');
 
@@ -612,21 +623,26 @@ export const getActiveCompetitionBanner = async (req, res) => {
 // COMPETITION CRUD
 // -------------------------------------------------------
 
-export const generateCompetitionSlug = (title, topic, id) => {
-  const parts = [title, topic].filter(Boolean).join(' ');
-  const clean = String(parts || '')
-    .toLowerCase()
-    .trim()
-    .replace(/[^\w\s-]/g, '')
-    .replace(/[\s_-]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return clean || (id ? `competition-${id}` : 'competition');
-};
-
+// const formatCompetition = (row) => ({
+//   id: String(row.id),
+//   title: row.title,
+//   competitionDate: row.competition_date,
+//   registrationStartDate: row.registration_start_date,
+//   topic: row.topic,
+//   advisorOrganizer: row.advisor_organizer,
+//   competitionUrl: row.competition_url,
+//   overview: row.overview,
+//   objective: row.objective,
+//   participants: row.participants,
+//   imageUrl: row.image_url,
+//   isActive: row.is_active,
+//   createdAt: row.created_at,
+//   updatedAt: row.updated_at,
+// });
 const formatCompetition = (row) => ({
   id: String(row.id),
   title: row.title,
-  slug: row.slug || generateCompetitionSlug(row.title, row.topic, row.id),
+  slug: row.slug,
   competitionDate: row.competition_date,
   registrationStartDate: row.registration_start_date,
   topic: row.topic,
@@ -644,7 +660,7 @@ const formatCompetition = (row) => ({
 const competitionColumns = `
   id,
   title,
-  slug,
+    slug,
   competition_date,
   registration_start_date,
   topic,
@@ -816,64 +832,55 @@ export const getCompetitions = async (req, res, next) => {
 // GET /api/admin/competitions/:id
 // -------------------------------------------------------
 
+// export const getCompetitionById = async (req, res, next) => {
+//   try {
+//     const { id } = req.params;
+
+//     if (!/^\d+$/.test(id)) {
+//       return res.status(400).json({
+//         success: false,
+//         message: 'Invalid competition ID.',
+//       });
+//     }
+
+//     const result = await db.query(
+//       `SELECT ${competitionColumns}
+//        FROM competitions
+//        WHERE id = $1`,
+//       [id]
+//     );
+
+//     if (result.rows.length === 0) {
+//       return res.status(404).json({
+//         success: false,
+//         message: 'Competition not found.',
+//       });
+//     }
+
+//     return res.status(200).json({
+//       success: true,
+//       data: formatCompetition(result.rows[0]),
+//     });
+//   } catch (error) {
+//     next(error);
+//   }
+// };
+
+
 export const getCompetitionById = async (req, res, next) => {
   try {
     const { id } = req.params;
 
-    if (!id || typeof id !== 'string') {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid competition identifier.',
-      });
-    }
+    const isNumericId = /^\d+$/.test(id);
 
-    const cleanParam = decodeURIComponent(id).trim();
-    const isNumeric = /^\d+$/.test(cleanParam);
+    const result = await db.query(
+      `SELECT ${competitionColumns}
+       FROM competitions
+       WHERE ${isNumericId ? 'id' : 'slug'} = $1`,
+      [id]
+    );
 
-    let result;
-    if (isNumeric) {
-      result = await db.query(
-        `SELECT ${competitionColumns}
-         FROM competitions
-         WHERE id = $1`,
-        [cleanParam]
-      );
-    } else {
-      result = await db.query(
-        `SELECT ${competitionColumns}
-         FROM competitions
-         WHERE LOWER(slug) = LOWER($1)`,
-        [cleanParam]
-      );
-
-      // Flexible fallback matching if slug differs slightly
-      if (result.rows.length === 0) {
-        const allComps = await db.query(`SELECT ${competitionColumns} FROM competitions`);
-        const targetClean = cleanParam.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-        const matched = allComps.rows.find((c) => {
-          const compSlug = (c.slug || '').toLowerCase();
-          const gen1 = generateCompetitionSlug(c.title, c.topic, c.id);
-          const gen2 = `${c.title || ''} ${c.topic || ''}`.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-          const titleSlug = (c.title || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-          return (
-            compSlug === cleanParam.toLowerCase() ||
-            compSlug === targetClean ||
-            gen1 === cleanParam.toLowerCase() ||
-            gen1 === targetClean ||
-            gen2 === cleanParam.toLowerCase() ||
-            gen2 === targetClean ||
-            titleSlug === cleanParam.toLowerCase() ||
-            titleSlug === targetClean
-          );
-        });
-
-        if (matched) {
-          result = { rows: [matched] };
-        }
-      }
-    }
-
-    if (!result || result.rows.length === 0) {
+    if (result.rows.length === 0) {
       return res.status(404).json({
         success: false,
         message: 'Competition not found.',
@@ -889,25 +896,109 @@ export const getCompetitionById = async (req, res, next) => {
   }
 };
 
+
 // -------------------------------------------------------
 // POST /api/admin/competitions
 // -------------------------------------------------------
+
+// export const createCompetition = async (req, res, next) => {
+//   try {
+//     const body = req.body || {};
+//     const errors = validateCompetition(body);
+//     const dateError = validateCompetitionDates(
+//   body.competitionDate ?? body.competition_date,
+//   body.registrationStartDate ?? body.registration_start_date
+// );
+
+// if (dateError) {
+//   return res.status(400).json({
+//     success: false,
+//     message: dateError,
+//   });
+// }
+
+//     if (errors.length > 0) {
+//       return res.status(400).json({
+//         success: false,
+//         message: errors.join(' '),
+//       });
+//     }
+
+//     const isActive = normalizeActive(
+//       body.isActive !== undefined ? body.isActive : body.is_active,
+//       true
+//     );
+
+//     const imageValue =
+//       body.imageUrl !== undefined ? body.imageUrl : body.image;
+
+//     const values = [
+//       body.title.trim(),
+//       normalizeDate(body.competitionDate),
+//       normalizeDate(body.registrationStartDate),
+//       normalizeText(body.topic),
+//       normalizeText(body.advisorOrganizer),
+//       normalizeText(body.competitionUrl),
+//       normalizeText(body.overview),
+//       normalizeText(body.objective),
+//       normalizeText(body.participants),
+//       normalizeText(imageValue),
+//       isActive,
+//     ];
+
+//     if (values.some((value) => value === null)) {
+//       return res.status(400).json({
+//         success: false,
+//         message:
+//           'Please provide valid text values for the competition fields.',
+//       });
+//     }
+
+//     const result = await db.query(
+//       `INSERT INTO competitions (
+//         title,
+//         competition_date,
+//         registration_start_date,
+//         topic,
+//         advisor_organizer,
+//         competition_url,
+//         overview,
+//         objective,
+//         participants,
+//         image_url,
+//         is_active
+//       )
+//       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+//       RETURNING ${competitionColumns}`,
+//       values
+//     );
+
+//     return res.status(201).json({
+//       success: true,
+//       message: 'Competition created successfully.',
+//       data: formatCompetition(result.rows[0]),
+//     });
+//   } catch (error) {
+//     next(error);
+//   }
+// };
 
 export const createCompetition = async (req, res, next) => {
   try {
     const body = req.body || {};
     const errors = validateCompetition(body);
-    const dateError = validateCompetitionDates(
-  body.competitionDate ?? body.competition_date,
-  body.registrationStartDate ?? body.registration_start_date
-);
 
-if (dateError) {
-  return res.status(400).json({
-    success: false,
-    message: dateError,
-  });
-}
+    const dateError = validateCompetitionDates(
+      body.competitionDate ?? body.competition_date,
+      body.registrationStartDate ?? body.registration_start_date
+    );
+
+    if (dateError) {
+      return res.status(400).json({
+        success: false,
+        message: dateError,
+      });
+    }
 
     if (errors.length > 0) {
       return res.status(400).json({
@@ -924,7 +1015,7 @@ if (dateError) {
     const imageValue =
       body.imageUrl !== undefined ? body.imageUrl : body.image;
 
-    const slug = generateCompetitionSlug(body.title, body.topic);
+    // const slug = generateCompetitionSlug(body.title, body.topic);
 
     const values = [
       body.title.trim(),
@@ -969,10 +1060,27 @@ if (dateError) {
       values
     );
 
+    const competition = result.rows[0];
+
+    // Generate slug using the newly created competition ID
+    const slug = generateCompetitionSlug(
+      competition.title,
+      competition.id
+    );
+
+    // Save the generated slug
+    const updatedResult = await db.query(
+      `UPDATE competitions
+       SET slug = $1
+       WHERE id = $2
+       RETURNING ${competitionColumns}`,
+      [slug, competition.id]
+    );
+
     return res.status(201).json({
       success: true,
       message: 'Competition created successfully.',
-      data: formatCompetition(result.rows[0]),
+      data: formatCompetition(updatedResult.rows[0]),
     });
   } catch (error) {
     next(error);
@@ -1104,7 +1212,7 @@ if (dateError) {
           : existing.is_active;
 
     const isActive = normalizeActive(activeInput, existing.is_active);
-    const slug = generateCompetitionSlug(title, topic, id);
+    // const slug = generateCompetitionSlug(title, topic, id);
 
     const values = [
       id,
