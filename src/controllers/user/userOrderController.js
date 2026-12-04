@@ -9,6 +9,7 @@ import {
   calculateAuthoritativeShippingFee,
 } from '../../services/orderPricingService.js';
 import { withSavepoint, PAYMENT_UPSERT_CONFLICT } from '../../services/razorpayCheckoutService.js';
+import { upsertUserGst } from '../../services/userGstService.js';
 import { recordOrderPlaced, ORDER_STATUS } from '../../services/orderLifecycleService.js';
 import { normalizeIndianPhone, isValidIndianPhone, isValidPincode, gstinError, isValidBusinessName } from '../../utils/validators.js';
 import { ensureLogisticsSchema } from '../../services/logisticsSchema.js';
@@ -323,44 +324,16 @@ export const placeOrder = async (req, res) => {
     const orderResult = await client.query(orderInsertSql, orderValues);
     const createdOrder = orderResult.rows[0];
 
-    // If customer provided GST profile and is logged in, upsert into user_gst_numbers
+    // If customer provided GST profile and is logged in, save it to their GST numbers
     if (userId && customerGstin && billingBusinessName) {
-      await withSavepoint(client, 'sp_gst_upsert', async () => {
-        const countRes = await client.query(
-          `SELECT COUNT(*) FROM user_gst_numbers WHERE user_id = $1 AND status = 1`,
-          [userId]
-        );
-        const shouldBeDefault = parseInt(countRes.rows[0].count, 10) === 0;
-
-        await client.query(
-          `INSERT INTO user_gst_numbers (
-            user_id,
-            gstin,
-            legal_business_name,
-            trade_name,
-            billing_address_id,
-            is_default,
-            status,
-            created_at,
-            updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, 1, NOW(), NOW())
-          ON CONFLICT (user_id, gstin)
-          DO UPDATE SET
-            legal_business_name = EXCLUDED.legal_business_name,
-            trade_name = COALESCE(EXCLUDED.trade_name, user_gst_numbers.trade_name),
-            billing_address_id = COALESCE(EXCLUDED.billing_address_id, user_gst_numbers.billing_address_id),
-            status = 1,
-            updated_at = NOW()`,
-          [
-            userId,
-            customerGstin,
-            billingBusinessName,
-            tradeName,
-            req.body.billing_address_id || null,
-            shouldBeDefault,
-          ]
-        );
-      });
+      await withSavepoint(client, 'sp_gst_upsert', () =>
+        upsertUserGst(client, userId, {
+          gstin: customerGstin,
+          legal_business_name: billingBusinessName,
+          trade_name: tradeName,
+          billing_address_id: req.body.billing_address_id || null,
+        })
+      );
     }
 
     await withSavepoint(client, 'sp_order_history', () =>

@@ -32,7 +32,7 @@ BEGIN
     DROP TRIGGER IF EXISTS trg_sync_user_gst_legal_name ON user_gst_numbers;
     CREATE TRIGGER trg_sync_user_gst_legal_name
       BEFORE INSERT OR UPDATE ON user_gst_numbers
-      FOR EACH ROW EXECUTE FUNCTION sync_user_gst_legal_name();
+      FOR EACH ROW EXECUTE PROCEDURE sync_user_gst_legal_name(); -- PROCEDURE: also works on PostgreSQL < 11
   END IF;
 END $$;
 
