@@ -5,15 +5,53 @@
 
 class ShiprocketService {
   constructor() {
-    this.env = (process.env.SHIPROCKET_ENV || 'production').toLowerCase();
-    const rawBase = (process.env.SHIPROCKET_BASE_URL || 'https://apiv2.shiprocket.in').replace(/\/$/, '');
-    this.baseUrl = rawBase.replace(/\/v1\/external\/?$/, '');
-    this.email = process.env.SHIPROCKET_EMAIL;
-    this.password = process.env.SHIPROCKET_PASSWORD;
-    this.pickupLocation = process.env.SHIPROCKET_PICKUP_LOCATION || 'Primary';
-
     this.cachedToken = null;
     this.tokenExpiresAt = null;
+    this._overrides = {}; // test hooks: assigning e.g. service.email overrides the env value
+  }
+
+  // Read configuration lazily so the service works regardless of module import
+  // order relative to dotenv loading.
+  get env() {
+    return this._overrides['env'] !== undefined ? this._overrides['env'] : (process.env.SHIPROCKET_ENV || 'production').toLowerCase();
+  }
+
+  set env(value) {
+    this._overrides['env'] = value;
+  }
+
+  set baseUrl(value) {
+    this._overrides.baseUrl = value;
+  }
+
+  get baseUrl() {
+    if (this._overrides.baseUrl !== undefined) return this._overrides.baseUrl;
+    const rawBase = (process.env.SHIPROCKET_BASE_URL || 'https://apiv2.shiprocket.in').replace(/\/$/, '');
+    return rawBase.replace(/\/v1\/external\/?$/, '');
+  }
+
+  get email() {
+    return this._overrides['email'] !== undefined ? this._overrides['email'] : process.env.SHIPROCKET_EMAIL;
+  }
+
+  set email(value) {
+    this._overrides['email'] = value;
+  }
+
+  get password() {
+    return this._overrides['password'] !== undefined ? this._overrides['password'] : process.env.SHIPROCKET_PASSWORD;
+  }
+
+  set password(value) {
+    this._overrides['password'] = value;
+  }
+
+  get pickupLocation() {
+    return this._overrides['pickupLocation'] !== undefined ? this._overrides['pickupLocation'] : process.env.SHIPROCKET_PICKUP_LOCATION || 'Primary';
+  }
+
+  set pickupLocation(value) {
+    this._overrides['pickupLocation'] = value;
   }
 
   /**
@@ -241,67 +279,87 @@ class ShiprocketService {
   }
 
   /**
-   * Create an Order / Shipment on Shiprocket
+   * Build the Shiprocket "create adhoc order" payload from an order.
+   * `order` uses camelCase fields; `pkg` carries the real packed dimensions.
+   * Throws (status 400) instead of inventing missing customer/address data.
    */
-  async createShiprocketOrder(order, items = []) {
+  buildOrderPayload(order, items = [], pkg = {}) {
+    const missing = [];
+    const pincode = String(order.shippingPostalCode || '').replace(/\D/g, '');
+    const phone = String(order.customerPhone || '').replace(/\D/g, '').slice(-10);
+    if (!order.customerName) missing.push('customer name');
+    if (!order.shippingAddress) missing.push('shipping address');
+    if (!order.shippingCity) missing.push('city');
+    if (!order.shippingState) missing.push('state');
+    if (pincode.length !== 6) missing.push('6-digit PIN code');
+    if (phone.length !== 10) missing.push('10-digit phone number');
+    if (!order.customerEmail) missing.push('email');
+    if (!items.length) missing.push('items');
+    for (const key of ['weightKg', 'lengthCm', 'breadthCm', 'heightCm']) {
+      if (!(Number(pkg[key]) > 0)) missing.push(`package ${key}`);
+    }
+    if (missing.length) {
+      const err = new Error(`Cannot create shipment, missing: ${missing.join(', ')}.`);
+      err.status = 400;
+      throw err;
+    }
+
     const orderDate = new Date(order.createdAt || Date.now());
-    const formattedDate = `${orderDate.getFullYear()}-${String(orderDate.getMonth() + 1).padStart(2, '0')}-${String(orderDate.getDate()).padStart(2, '0')} ${String(orderDate.getHours()).padStart(2, '0')}:${String(orderDate.getMinutes()).padStart(2, '0')}`;
+    const pad = (n) => String(n).padStart(2, '0');
+    const formattedDate = `${orderDate.getFullYear()}-${pad(orderDate.getMonth() + 1)}-${pad(orderDate.getDate())} ${pad(orderDate.getHours())}:${pad(orderDate.getMinutes())}`;
+    const nameParts = String(order.customerName).trim().split(/\s+/);
+    const method = String(order.paymentMethod || '').toLowerCase();
+    const isCod = method === 'cod' || method === 'cash on delivery';
 
-    // Parse Customer Name
-    const fullName = (order.customerName || 'Valued Customer').trim();
-    const nameParts = fullName.split(' ');
-    const firstName = nameParts[0] || 'Valued';
-    const lastName = nameParts.slice(1).join(' ') || 'Customer';
-
-    // Map order items to Shiprocket items
-    const orderItems = (items && items.length > 0 ? items : order.items || []).map((it) => ({
-      name: it.name || it.productName || 'Electronic Component',
-      sku: it.sku || it.productSku || `SKU-${it.productId || it.id || 'ITEM'}`,
-      units: parseInt(it.quantity || 1, 10),
-      selling_price: parseFloat(it.price || it.unitPrice || 0),
-      discount: 0,
-      tax: 0,
-      hsn: 85423100, // Electronics HSN code default
-    }));
-
-    // Calculate dimensions & weight defaults for electronics parcel
-    const totalQty = orderItems.reduce((acc, it) => acc + (it.units || 1), 0);
-    const weightKg = Math.max(0.2, Math.min(10.0, totalQty * 0.25));
-
-    const payload = {
+    return {
       order_id: String(order.orderNumber || order.id),
       order_date: formattedDate,
       pickup_location: this.pickupLocation,
-      channel_id: '',
-      comment: `Order #${order.orderNumber || order.id} from Makerspace Masters Store`,
-      billing_customer_name: firstName,
-      billing_last_name: lastName,
-      billing_address: String(order.shippingAddress || 'Store Address').trim(),
+      comment: `Order #${order.orderNumber || order.id}`,
+      billing_customer_name: nameParts[0],
+      billing_last_name: nameParts.slice(1).join(' '),
+      billing_address: String(order.shippingAddress).trim(),
       billing_address_2: '',
-      billing_city: order.shippingCity || 'Bengaluru',
-      billing_pincode: String(order.shippingPostalCode || '560001').replace(/\D/g, '').slice(0, 6),
-      billing_state: order.shippingState || 'Karnataka',
+      billing_city: order.shippingCity,
+      billing_pincode: pincode,
+      billing_state: order.shippingState,
       billing_country: order.shippingCountry || 'India',
-      billing_email: order.customerEmail || 'orders@makerspacemasters.com',
-      billing_phone: String(order.customerPhone || '9876543210').replace(/\D/g, '').slice(-10),
+      billing_email: order.customerEmail,
+      billing_phone: phone,
       shipping_is_billing: true,
-      order_items: orderItems,
-      payment_method: String(order.paymentMethod || '').toLowerCase() === 'cod' ? 'COD' : 'Prepaid',
+      order_items: items.map((it) => ({
+        name: it.name || `Product ${it.productId}`,
+        sku: it.sku || `SKU-${it.productId || it.id}`,
+        units: parseInt(it.quantity || 1, 10),
+        selling_price: parseFloat(it.price || 0),
+        discount: 0,
+        tax: 0,
+        hsn: it.hsn || '',
+      })),
+      payment_method: isCod ? 'COD' : 'Prepaid',
       shipping_charges: parseFloat(order.shippingFee || 0),
       giftwrap_charges: 0,
       transaction_charges: 0,
       total_discount: 0,
-      sub_total: parseFloat(order.subtotal || order.totalAmount || 0),
-      length: 15,
-      breadth: 15,
-      height: 10,
-      weight: weightKg,
+      sub_total: parseFloat(order.subtotal || 0),
+      length: Number(pkg.lengthCm),
+      breadth: Number(pkg.breadthCm),
+      height: Number(pkg.heightCm),
+      weight: Number(pkg.weightKg),
     };
+  }
 
-    return this.request('/v1/external/orders/create/adhoc', {
+  /**
+   * Create an Order / Shipment on Shiprocket
+   */
+  async createShiprocketOrder(order, items = [], pkg = {}) {
+    const payload = this.buildOrderPayload(order, items, pkg);
+    const response = await this.request('/v1/external/orders/create/adhoc', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(20000),
     });
+    return { payload, response };
   }
 
   /**
@@ -382,6 +440,17 @@ class ShiprocketService {
 
     return this.request(`/v1/external/courier/track/shipment/${encodeURIComponent(shipmentId)}`, {
       method: 'GET',
+    });
+  }
+
+  /**
+   * Cancel Shiprocket orders (used when no AWB has been assigned yet)
+   */
+  async cancelOrders(shiprocketOrderIds) {
+    const ids = (Array.isArray(shiprocketOrderIds) ? shiprocketOrderIds : [shiprocketOrderIds]).map(String);
+    return this.request('/v1/external/orders/cancel', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
     });
   }
 

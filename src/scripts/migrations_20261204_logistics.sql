@@ -1,0 +1,157 @@
+-- Order tracking & logistics management (2026-12-04)
+-- Idempotent: safe to run repeatedly. Applied automatically at server start by
+-- src/services/logisticsSchema.js, or manually with:
+--   psql "$DATABASE_URL" -f src/scripts/migrations_20261204_logistics.sql
+
+-- 1. Orders: lifecycle, packing, assignment and package details --------------
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS packing_stage VARCHAR(30);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS assigned_logistics_id UUID REFERENCES admin_users(id) ON DELETE SET NULL;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS packing_started_at TIMESTAMPTZ;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS packed_at TIMESTAMPTZ;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS handed_over_at TIMESTAMPTZ;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS in_transit_at TIMESTAMPTZ;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS package_weight_kg NUMERIC(8,3);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS package_length_cm NUMERIC(8,2);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS package_breadth_cm NUMERIC(8,2);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS package_height_cm NUMERIC(8,2);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shiprocket_courier_id VARCHAR(100);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS tracking_url TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS tracking_synced_at TIMESTAMPTZ;
+ALTER TABLE orders ALTER COLUMN tracking_status TYPE VARCHAR(100);
+
+-- Legacy "Shipped" is "In Transit" in the new lifecycle
+UPDATE orders SET status = 'In Transit', in_transit_at = COALESCE(in_transit_at, updated_at)
+WHERE status = 'Shipped';
+UPDATE orders SET delivered_at = COALESCE(delivered_at, delivery_date, updated_at)
+WHERE status = 'Delivered' AND delivered_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
+CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_orders_assigned_logistics ON orders(assigned_logistics_id);
+CREATE INDEX IF NOT EXISTS idx_orders_awb ON orders(shiprocket_awb_code) WHERE shiprocket_awb_code IS NOT NULL;
+
+-- 2. Order status history (audit trail of every lifecycle change) -----------
+CREATE TABLE IF NOT EXISTS order_status_history (
+  id BIGSERIAL PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  event VARCHAR(50) NOT NULL,             -- ORDER_PLACED, APPROVED, PACKING_STARTED, PACKED, SHIPMENT_CREATED, ...
+  from_status VARCHAR(50),
+  to_status VARCHAR(50),
+  actor_type VARCHAR(20) NOT NULL,        -- admin | logistics | shiprocket | system | customer
+  actor_id UUID,
+  actor_name VARCHAR(255),
+  note TEXT,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_order_status_history_order ON order_status_history(order_id, created_at);
+
+-- 3. Logistics assignments ----------------------------------------------------
+CREATE TABLE IF NOT EXISTS logistics_assignments (
+  id BIGSERIAL PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  staff_id UUID NOT NULL REFERENCES admin_users(id) ON DELETE CASCADE,
+  assigned_by UUID REFERENCES admin_users(id) ON DELETE SET NULL,
+  assigned_by_name VARCHAR(255),
+  note TEXT,
+  assigned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  unassigned_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_logistics_assignments_order ON logistics_assignments(order_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_logistics_assignments_active
+  ON logistics_assignments(order_id) WHERE unassigned_at IS NULL;
+
+-- 4. Shipments (existing table, extended) --------------------------------------
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS current_status VARCHAR(100);
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS current_status_code INTEGER;
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS current_location TEXT;
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS tracking_data JSONB;
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS tracking_url TEXT;
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS etd TIMESTAMPTZ;
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS pickup_requested_at TIMESTAMPTZ;
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS error_message TEXT;
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS created_by UUID;
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS request_payload JSONB;
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS response_payload JSONB;
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS awb_assigned_at TIMESTAMPTZ;
+
+-- Older code could insert several shipments per order: keep only the newest active one.
+UPDATE shipments s SET status = 'SUPERSEDED', updated_at = NOW()
+WHERE s.status NOT IN ('CANCELLED', 'FAILED', 'SUPERSEDED')
+  AND EXISTS (
+    SELECT 1 FROM shipments n
+    WHERE n.order_id = s.order_id
+      AND n.status NOT IN ('CANCELLED', 'FAILED', 'SUPERSEDED')
+      AND n.id > s.id
+  );
+
+-- At most one live shipment per order (prevents duplicate Shiprocket shipments)
+CREATE UNIQUE INDEX IF NOT EXISTS uq_shipments_active_order
+  ON shipments(order_id) WHERE status NOT IN ('CANCELLED', 'FAILED', 'SUPERSEDED');
+CREATE INDEX IF NOT EXISTS idx_shipments_awb ON shipments(awb_code) WHERE awb_code IS NOT NULL;
+
+-- 5. Manual handover to the courier -------------------------------------------
+CREATE TABLE IF NOT EXISTS shipment_handovers (
+  id BIGSERIAL PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  shipment_id INTEGER REFERENCES shipments(id) ON DELETE SET NULL,
+  awb_code VARCHAR(100) NOT NULL,
+  courier_name VARCHAR(150),
+  status VARCHAR(30) NOT NULL DEFAULT 'HANDED_OVER',
+  handed_over_by UUID REFERENCES admin_users(id) ON DELETE SET NULL,
+  handed_over_by_name VARCHAR(255),
+  handed_over_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  notes TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_shipment_handovers_shipment ON shipment_handovers(shipment_id);
+CREATE INDEX IF NOT EXISTS idx_shipment_handovers_order ON shipment_handovers(order_id);
+
+-- 6. Tracking events (from Shiprocket webhook or API polling) ------------------
+CREATE TABLE IF NOT EXISTS tracking_events (
+  id BIGSERIAL PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  shipment_id INTEGER REFERENCES shipments(id) ON DELETE SET NULL,
+  awb_code VARCHAR(100),
+  status_label VARCHAR(150),
+  status_code INTEGER,
+  activity TEXT,
+  location TEXT,
+  event_time TIMESTAMPTZ,
+  source VARCHAR(20) NOT NULL,            -- webhook | api
+  dedupe_key VARCHAR(64) NOT NULL UNIQUE,
+  raw JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_tracking_events_order ON tracking_events(order_id, event_time);
+
+-- 7. Delivery confirmations (only from verified Shiprocket data) ---------------
+CREATE TABLE IF NOT EXISTS delivery_confirmations (
+  id BIGSERIAL PRIMARY KEY,
+  order_id INTEGER NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
+  shipment_id INTEGER REFERENCES shipments(id) ON DELETE SET NULL,
+  awb_code VARCHAR(100),
+  delivered_at TIMESTAMPTZ NOT NULL,
+  confirmed_via VARCHAR(30) NOT NULL,     -- api | webhook+api
+  status_label VARCHAR(150),
+  raw JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 8. Shiprocket webhook receipts (duplicate-delivery protection) ---------------
+CREATE TABLE IF NOT EXISTS shiprocket_webhook_receipts (
+  id BIGSERIAL PRIMARY KEY,
+  payload_hash VARCHAR(64) NOT NULL UNIQUE,
+  awb_code VARCHAR(100),
+  status_label VARCHAR(150),
+  order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+  outcome VARCHAR(50),
+  error TEXT,
+  raw JSONB,
+  received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  processed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_shiprocket_webhook_receipts_awb ON shiprocket_webhook_receipts(awb_code);

@@ -39,6 +39,11 @@ import userEnquiryRoutes from './routes/user/userEnquiryRoutes.js';
 import userModuleRoutes from "./routes/user/userModuleRoutes.js";
 import userChatbotRoutes from './routes/user/userChatbotRoutes.js';
 import userPaymentRoutes from './routes/user/userPaymentRoutes.js';
+import { razorpayWebhook } from './controllers/user/userPaymentController.js';
+import logisticsRoutes from './routes/admin/logisticsRoutes.js';
+import { trackingWebhook } from './controllers/admin/logisticsController.js';
+import { startTrackingSyncCron, stopTrackingSyncCron } from './services/trackingService.js';
+import { ensureLogisticsSchema } from './services/logisticsSchema.js';
 import userBlogsRoute from './routes/user/userBlogsRoute.js';
 import userPrintRequestRoutes from './routes/user/userPrintRequestRoutes.js';
 import tokenService from './services/tokenService.js';
@@ -124,7 +129,21 @@ app.use(
 );
 
 // SEC-07: Constrain payload size to prevent resource exhaustion / OOM crashes
-app.use(express.json({ limit: '10mb' }));
+app.use(
+  express.json({
+    limit: '10mb',
+    // Keep the exact bytes for webhook signature verification (Razorpay signs the raw body)
+    verify: (req, res, buf) => {
+      if (
+        req.originalUrl &&
+        (req.originalUrl.startsWith('/api/payments/razorpay/webhook') ||
+          req.originalUrl.startsWith('/api/logistics/tracking-webhook'))
+      ) {
+        req.rawBody = buf;
+      }
+    },
+  })
+);
 app.use(express.urlencoded({ limit: '10mb', extended: true }));
 
 // SEC-07: Rate Limiters for brute-force protection (Exempts safe GET/HEAD/OPTIONS and session heartbeats)
@@ -454,6 +473,11 @@ app.get('/health', (req, res) => {
 });
 
 
+// Razorpay server-to-server webhook (signature-verified; mounted before the checkout rate limiter)
+app.post('/api/payments/razorpay/webhook', razorpayWebhook);
+// Shiprocket tracking webhook (x-api-key token-verified)
+app.post('/api/logistics/tracking-webhook', trackingWebhook);
+
 // Limit only order creation / checkout / payment actions
 app.use(
   [
@@ -468,10 +492,10 @@ app.use(
 // Admin Management API Routes (with rate-limiting on auth endpoints)
 app.use('/api/admin/auth', authLimiter, authRoutes);
 
+app.use('/api/admin', logisticsRoutes);
 app.use('/api/admin', adminPrintRequestRoutes);
 app.use('/api/admin', adminPrintMaterialRoutes);
-
-// app.use('/api/admin', adminPrototypeRoutes);
+app.use('/api/admin', adminPrototypeRoutes);
 app.use('/api/admin', moduleRoutes);
 app.use('/api/admin', categoryRoutes);
 app.use('/api/admin', productRoutes);
@@ -567,6 +591,11 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
 
   // Start background FTP sync cron
   startFtpSyncCron();
+
+  // Logistics schema + periodic Shiprocket tracking sync
+  ensureLogisticsSchema()
+    .then(() => startTrackingSyncCron())
+    .catch((err) => console.error('[Logistics] Schema migration failed:', err.message));
 });
 
 server.on('error', (err) => {
@@ -583,6 +612,7 @@ server.on('error', (err) => {
 
 const gracefulShutdown = () => {
   stopFtpSyncCron();
+  stopTrackingSyncCron();
   server.close(() => {
     process.exit(0);
   });

@@ -3,13 +3,18 @@ export const USER_TYPES = {
   1: 'SUPER_ADMIN',
   4: '3D',
   5: 'STAFF',
+  6: 'LOGISTICS',
 };
 
 export const USER_TYPE_CODES = {
   SUPER_ADMIN: 1,
   '3D': 4,
   STAFF: 5,
+  LOGISTICS: 6,
 };
+
+// Admin-panel user types that may be created through the admin user APIs
+export const ADMIN_USER_TYPE_CODES = [1, 4, 5, 6];
 
 export const ROLE_PERMISSIONS = {
   1: [
@@ -35,10 +40,13 @@ export const ROLE_PERMISSIONS = {
     'manage_competitions',
     'manage_showcases',
   ],
+  // Logistics staff: packing + handover only. Cannot confirm delivery, manage staff or settings.
+  6: ['view_logistics_orders', 'manage_packing', 'create_shipments', 'manage_handover'],
 };
 
 export default {
   USER_TYPES,
   USER_TYPE_CODES,
+  ADMIN_USER_TYPE_CODES,
   ROLE_PERMISSIONS,
 };

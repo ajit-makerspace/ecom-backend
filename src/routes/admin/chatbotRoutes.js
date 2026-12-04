@@ -7,15 +7,15 @@ import {
   toggleChatbotIntentStatus,
   bulkImportChatbotIntents,
 } from '../../controllers/admin/adminChatbotController.js';
-import { authenticateToken } from '../../middleware/auth.js';
+import { authenticateToken, requireAdmin } from '../../middleware/auth.js';
 
 const router = express.Router();
 
-router.get('/chatbot-intents', authenticateToken, getAdminChatbotIntents);
-router.post('/chatbot-intents/bulk-import', authenticateToken, bulkImportChatbotIntents);
-router.post('/chatbot-intents', authenticateToken, createChatbotIntent);
-router.put('/chatbot-intents/:id', authenticateToken, updateChatbotIntent);
-router.delete('/chatbot-intents/:id', authenticateToken, deleteChatbotIntent);
-router.patch('/chatbot-intents/:id/status', authenticateToken, toggleChatbotIntentStatus);
+router.get('/chatbot-intents', authenticateToken, requireAdmin, getAdminChatbotIntents);
+router.post('/chatbot-intents/bulk-import', authenticateToken, requireAdmin, bulkImportChatbotIntents);
+router.post('/chatbot-intents', authenticateToken, requireAdmin, createChatbotIntent);
+router.put('/chatbot-intents/:id', authenticateToken, requireAdmin, updateChatbotIntent);
+router.delete('/chatbot-intents/:id', authenticateToken, requireAdmin, deleteChatbotIntent);
+router.patch('/chatbot-intents/:id/status', authenticateToken, requireAdmin, toggleChatbotIntentStatus);
 
 export default router;
