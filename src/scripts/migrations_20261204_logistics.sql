@@ -4,6 +4,13 @@
 --   psql "$DATABASE_URL" -f src/scripts/migrations_20261204_logistics.sql
 
 -- 1. Orders: lifecycle, packing, assignment and package details --------------
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shiprocket_order_id VARCHAR(100);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shiprocket_shipment_id VARCHAR(100);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shiprocket_awb_code VARCHAR(100);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shiprocket_courier_name VARCHAR(150);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_label_url TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS tracking_status VARCHAR(100);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_date TIMESTAMPTZ;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS packing_stage VARCHAR(30);
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS assigned_logistics_id UUID REFERENCES admin_users(id) ON DELETE SET NULL;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
@@ -65,6 +72,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_logistics_assignments_active
   ON logistics_assignments(order_id) WHERE unassigned_at IS NULL;
 
 -- 4. Shipments (existing table, extended) --------------------------------------
+CREATE TABLE IF NOT EXISTS shipments (
+  id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  shiprocket_order_id VARCHAR(100),
+  shipment_id VARCHAR(100),
+  awb_code VARCHAR(100),
+  courier_id VARCHAR(100),
+  courier_name VARCHAR(150),
+  label_url TEXT,
+  status VARCHAR(50) NOT NULL DEFAULT 'ORDER_CREATED',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_shipments_order_id ON shipments(order_id);
 ALTER TABLE shipments ADD COLUMN IF NOT EXISTS current_status VARCHAR(100);
 ALTER TABLE shipments ADD COLUMN IF NOT EXISTS current_status_code INTEGER;
 ALTER TABLE shipments ADD COLUMN IF NOT EXISTS current_location TEXT;
