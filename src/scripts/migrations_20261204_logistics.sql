@@ -152,53 +152,83 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_shipments_active_order
   ON shipments(order_id) WHERE status NOT IN ('CANCELLED', 'FAILED', 'SUPERSEDED');
 CREATE INDEX IF NOT EXISTS idx_shipments_awb ON shipments(awb_code) WHERE awb_code IS NOT NULL;
 
--- 5. Manual handover to the courier -------------------------------------------
-CREATE TABLE IF NOT EXISTS shipment_handovers (
-  id BIGSERIAL PRIMARY KEY,
-  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-  shipment_id INTEGER REFERENCES shipments(id) ON DELETE SET NULL,
-  awb_code VARCHAR(100) NOT NULL,
-  courier_name VARCHAR(150),
-  status VARCHAR(30) NOT NULL DEFAULT 'HANDED_OVER',
-  handed_over_by UUID REFERENCES admin_users(id) ON DELETE SET NULL,
-  handed_over_by_name VARCHAR(255),
-  handed_over_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  notes TEXT,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+-- 5, 6, 7. Handover, tracking events & delivery confirmations -----------------
+-- Match shipments.id column type dynamically (older DBs may use UUID while newer ones use INTEGER).
+DO $$
+DECLARE
+  v_shipment_id_type TEXT;
+BEGIN
+  SELECT format_type(a.atttypid, a.atttypmod)
+  INTO v_shipment_id_type
+  FROM pg_attribute a
+  JOIN pg_class c ON c.oid = a.attrelid
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE pg_table_is_visible(c.oid)
+    AND c.relname = 'shipments'
+    AND a.attname = 'id'
+    AND NOT a.attisdropped
+  ORDER BY (n.nspname = current_schema()) DESC
+  LIMIT 1;
+
+  IF v_shipment_id_type IS NULL THEN
+    v_shipment_id_type := 'INTEGER';
+  END IF;
+
+  EXECUTE format(
+    'CREATE TABLE IF NOT EXISTS shipment_handovers (
+      id BIGSERIAL PRIMARY KEY,
+      order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+      shipment_id %s REFERENCES shipments(id) ON DELETE SET NULL,
+      awb_code VARCHAR(100) NOT NULL,
+      courier_name VARCHAR(150),
+      status VARCHAR(30) NOT NULL DEFAULT ''HANDED_OVER'',
+      handed_over_by UUID REFERENCES admin_users(id) ON DELETE SET NULL,
+      handed_over_by_name VARCHAR(255),
+      handed_over_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      notes TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )',
+    v_shipment_id_type
+  );
+
+  EXECUTE format(
+    'CREATE TABLE IF NOT EXISTS tracking_events (
+      id BIGSERIAL PRIMARY KEY,
+      order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+      shipment_id %s REFERENCES shipments(id) ON DELETE SET NULL,
+      awb_code VARCHAR(100),
+      status_label VARCHAR(150),
+      status_code INTEGER,
+      activity TEXT,
+      location TEXT,
+      event_time TIMESTAMPTZ,
+      source VARCHAR(20) NOT NULL,
+      dedupe_key VARCHAR(64) NOT NULL UNIQUE,
+      raw JSONB,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )',
+    v_shipment_id_type
+  );
+
+  EXECUTE format(
+    'CREATE TABLE IF NOT EXISTS delivery_confirmations (
+      id BIGSERIAL PRIMARY KEY,
+      order_id INTEGER NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
+      shipment_id %s REFERENCES shipments(id) ON DELETE SET NULL,
+      awb_code VARCHAR(100),
+      delivered_at TIMESTAMPTZ NOT NULL,
+      confirmed_via VARCHAR(30) NOT NULL,
+      status_label VARCHAR(150),
+      raw JSONB,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )',
+    v_shipment_id_type
+  );
+END $$;
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_shipment_handovers_shipment ON shipment_handovers(shipment_id);
 CREATE INDEX IF NOT EXISTS idx_shipment_handovers_order ON shipment_handovers(order_id);
-
--- 6. Tracking events (from Shiprocket webhook or API polling) ------------------
-CREATE TABLE IF NOT EXISTS tracking_events (
-  id BIGSERIAL PRIMARY KEY,
-  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-  shipment_id INTEGER REFERENCES shipments(id) ON DELETE SET NULL,
-  awb_code VARCHAR(100),
-  status_label VARCHAR(150),
-  status_code INTEGER,
-  activity TEXT,
-  location TEXT,
-  event_time TIMESTAMPTZ,
-  source VARCHAR(20) NOT NULL,            -- webhook | api
-  dedupe_key VARCHAR(64) NOT NULL UNIQUE,
-  raw JSONB,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
 CREATE INDEX IF NOT EXISTS idx_tracking_events_order ON tracking_events(order_id, event_time);
-
--- 7. Delivery confirmations (only from verified Shiprocket data) ---------------
-CREATE TABLE IF NOT EXISTS delivery_confirmations (
-  id BIGSERIAL PRIMARY KEY,
-  order_id INTEGER NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
-  shipment_id INTEGER REFERENCES shipments(id) ON DELETE SET NULL,
-  awb_code VARCHAR(100),
-  delivered_at TIMESTAMPTZ NOT NULL,
-  confirmed_via VARCHAR(30) NOT NULL,     -- api | webhook+api
-  status_label VARCHAR(150),
-  raw JSONB,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
 
 -- 8. Shiprocket webhook receipts (duplicate-delivery protection) ---------------
 CREATE TABLE IF NOT EXISTS shiprocket_webhook_receipts (
