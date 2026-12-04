@@ -1,5 +1,6 @@
 import db from '../../config/db.js';
 import { ensureProfileSchema } from '../../services/profileSchema.js';
+import { upsertUserGst, legalNameSetClause } from '../../services/userGstService.js';
 import {
   ValidationError,
   normalizeIndianPhone,
@@ -81,8 +82,14 @@ function handleError(res, err, label, fallback) {
   if (err?.code === '23505') {
     return res.status(409).json({ success: false, message: 'This GSTIN is already saved on your account.', errors: { gstin: 'Already saved.' } });
   }
-  console.error(`${label}:`, err);
-  return res.status(500).json({ success: false, message: fallback });
+  console.error(`${label}:`, {
+    code: err?.code,
+    message: err?.message,
+    detail: err?.detail,
+    column: err?.column,
+    constraint: err?.constraint,
+  });
+  return res.status(500).json({ success: false, message: fallback, code: err?.code });
 }
 
 /** The billing address linked to a GSTIN must belong to the same user. */
@@ -92,28 +99,13 @@ async function assertOwnAddress(userId, addressId) {
   if (rows.length === 0) throw new ValidationError({ billing_address_id: 'Select one of your saved addresses.' });
 }
 
+/** Runs the profile migration but never blocks a request on it (logged in profileSchema.js). */
+const tryProfileSchema = () => ensureProfileSchema().catch(() => {});
+
 /** Insert or update a GSTIN for a user (shared by profile save and the GST tab). */
-async function upsertGst(userId, { gstin, legal_business_name, trade_name = null, billing_address_id = null, makeDefault = false }) {
-  await ensureProfileSchema();
-  const countRes = await db.query('SELECT COUNT(*) FROM user_gst_numbers WHERE user_id = $1 AND status = 1', [userId]);
-  const shouldBeDefault = makeDefault || parseInt(countRes.rows[0].count, 10) === 0;
-  if (shouldBeDefault) {
-    await db.query('UPDATE user_gst_numbers SET is_default = FALSE WHERE user_id = $1', [userId]);
-  }
-  const { rows } = await db.query(
-    `INSERT INTO user_gst_numbers (user_id, gstin, legal_business_name, trade_name, billing_address_id, is_default, status, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, 1, NOW(), NOW())
-     ON CONFLICT (user_id, gstin) DO UPDATE SET
-       legal_business_name = EXCLUDED.legal_business_name,
-       trade_name = COALESCE(EXCLUDED.trade_name, user_gst_numbers.trade_name),
-       billing_address_id = COALESCE(EXCLUDED.billing_address_id, user_gst_numbers.billing_address_id),
-       is_default = CASE WHEN $6 THEN TRUE ELSE user_gst_numbers.is_default END,
-       status = 1,
-       updated_at = NOW()
-     RETURNING *`,
-    [userId, gstin, legal_business_name, trade_name, billing_address_id, shouldBeDefault]
-  );
-  return rows[0];
+async function upsertGst(userId, details) {
+  await tryProfileSchema();
+  return upsertUserGst(db, userId, details);
 }
 
 // ---------------------------------------------------------------------------
@@ -320,7 +312,7 @@ export const deleteAddress = async (req, res) => {
 
 export const getUserGstNumbers = async (req, res) => {
   try {
-    await ensureProfileSchema();
+    await tryProfileSchema();
     const { rows } = await db.query(
       `SELECT ugn.*,
               ua.first_name AS addr_first_name, ua.last_name AS addr_last_name,
@@ -351,7 +343,7 @@ export const createUserGstNumber = async (req, res) => {
 
 export const updateUserGstNumber = async (req, res) => {
   try {
-    await ensureProfileSchema();
+    await tryProfileSchema();
     const userId = req.user.id;
     const id = Number(req.params.id);
     if (!Number.isSafeInteger(id)) return res.status(400).json({ success: false, message: 'Invalid GST record.' });
@@ -363,10 +355,12 @@ export const updateUserGstNumber = async (req, res) => {
       await db.query('UPDATE user_gst_numbers SET is_default = FALSE WHERE user_id = $1 AND id <> $2', [userId, id]);
     }
 
+    const legalNameSql = await legalNameSetClause(db, '$2');
     const { rows } = await db.query(
       `UPDATE user_gst_numbers
        SET gstin = COALESCE($1, gstin),
-           legal_business_name = COALESCE($2, legal_business_name),
+           legal_business_name = COALESCE($2::text, legal_business_name),
+           ${legalNameSql}
            trade_name = CASE WHEN $3::boolean THEN $4 ELSE trade_name END,
            billing_address_id = CASE WHEN $5::boolean THEN $6::int ELSE billing_address_id END,
            is_default = COALESCE($7, is_default),
@@ -433,7 +427,7 @@ export const setDefaultGstNumber = async (req, res) => {
 // Backwards-compatible: primary/default GST profile
 export const getGstProfile = async (req, res) => {
   try {
-    await ensureProfileSchema();
+    await tryProfileSchema();
     const { rows } = await db.query(
       'SELECT * FROM user_gst_numbers WHERE user_id = $1 AND status = 1 ORDER BY is_default DESC, updated_at DESC LIMIT 1',
       [req.user.id]

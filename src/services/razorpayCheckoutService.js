@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import db from '../config/db.js';
 import { generateOrderNumber } from '../utils/orderNumberGenerator.js';
 import { recordOrderPlaced } from './orderLifecycleService.js';
+import { upsertUserGst } from './userGstService.js';
 import { normalizeIndianPhone, isValidIndianPhone, isValidPincode, gstinError, isValidBusinessName } from '../utils/validators.js';
 import {
   OrderPricingError,
@@ -558,32 +559,14 @@ export async function finalizePaidCheckout({ payment, signature = null, fallback
     }
 
     if (userId && orderData.customerGstin && orderData.billingBusinessName) {
-      await withSavepoint(client, 'sp_gst_upsert', async () => {
-        const countRes = await client.query(
-          'SELECT COUNT(*) FROM user_gst_numbers WHERE user_id = $1 AND status = 1',
-          [userId]
-        );
-        await client.query(
-          `INSERT INTO user_gst_numbers (
-            user_id, gstin, legal_business_name, trade_name, billing_address_id,
-            is_default, status, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, 1, NOW(), NOW())
-          ON CONFLICT (user_id, gstin) DO UPDATE SET
-            legal_business_name = EXCLUDED.legal_business_name,
-            trade_name = COALESCE(EXCLUDED.trade_name, user_gst_numbers.trade_name),
-            billing_address_id = COALESCE(EXCLUDED.billing_address_id, user_gst_numbers.billing_address_id),
-            status = 1,
-            updated_at = NOW()`,
-          [
-            userId,
-            orderData.customerGstin,
-            orderData.billingBusinessName,
-            orderData.tradeName,
-            orderData.billingAddressId,
-            parseInt(countRes.rows[0].count, 10) === 0,
-          ]
-        );
-      });
+      await withSavepoint(client, 'sp_gst_upsert', () =>
+        upsertUserGst(client, userId, {
+          gstin: orderData.customerGstin,
+          legal_business_name: orderData.billingBusinessName,
+          trade_name: orderData.tradeName,
+          billing_address_id: orderData.billingAddressId,
+        })
+      );
     }
 
     await client.query(
