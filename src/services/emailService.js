@@ -178,9 +178,8 @@ function getEmailLayout({ title, previewText, bodyContent }) {
         ${bodyContent}
       </div>
       <div class="footer">
-        <p style="margin: 0 0 6px 0;">This email was sent by <strong>Makerspace Masters Shop</strong>.</p>
         <p style="margin: 0 0 6px 0;">For inquiries or security assistance, contact <a href="mailto:${SENDER_EMAIL}">${SENDER_EMAIL}</a>.</p>
-        <p style="margin: 0; color: #cbd5e1;">© ${new Date().getFullYear()} Makerspace Masters Shop. All rights reserved.</p>
+        <p style="margin: 0; color: #cbd5e1;">© ${new Date().getFullYear()} Makerspace Shop. All rights reserved.</p>
       </div>
     </div>
   </div>
@@ -383,7 +382,7 @@ export async function sendOrderConfirmationEmail({
   shippingCountry = 'India',
   createdAt = new Date(),
 }) {
-  const subject = `Order Confirmed #${orderNumber} - Makerspace Masters Shop`;
+  const subject = `Order Confirmed #${orderNumber} - Makerspace Shop`;
   const formatINR = (val) =>
     `₹${parseFloat(val || 0).toLocaleString('en-IN', {
       minimumFractionDigits: 2,
