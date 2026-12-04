@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import db from '../config/db.js';
 import { generateOrderNumber } from '../utils/orderNumberGenerator.js';
 import { recordOrderPlaced } from './orderLifecycleService.js';
+import { normalizeIndianPhone, isValidIndianPhone, isValidPincode, gstinError, isValidBusinessName } from '../utils/validators.js';
 import {
   OrderPricingError,
   round2,
@@ -106,7 +107,7 @@ export function normalizeOrderData(src = {}, user = null) {
     src.lastName || shipping.last_name || shipping.lastName || user?.last_name || user?.lastName || ''
   ).trim();
   const email = String(src.email || shipping.email || user?.email || '').trim().toLowerCase();
-  const phone = String(src.phone || shipping.phone || user?.phone || '').trim();
+  const phone = normalizeIndianPhone(src.phone || shipping.phone || user?.phone || '');
   const address = String(src.address || shipping.address_line_1 || shipping.address || '').trim();
   const city = String(src.city || shipping.city || '').trim();
   const state = String(src.state || shipping.state || '').trim();
@@ -123,9 +124,23 @@ export function normalizeOrderData(src = {}, user = null) {
     throw new OrderPricingError(400, 'An email address is required to place an order.');
   }
 
+  if (!isValidIndianPhone(phone)) {
+    throw new OrderPricingError(400, 'A valid 10-digit mobile number is required for delivery.');
+  }
+  if (!isValidPincode(zip)) {
+    throw new OrderPricingError(400, 'A valid 6-digit delivery PIN code is required.');
+  }
+
   const requiresGstInvoice = Boolean(src.requires_gst_invoice || src.requiresGstInvoice);
   const customerGstin =
     requiresGstInvoice && src.customer_gstin ? String(src.customer_gstin).trim().toUpperCase() : null;
+  if (requiresGstInvoice) {
+    const gErr = gstinError(customerGstin);
+    if (gErr) throw new OrderPricingError(400, gErr);
+    if (!isValidBusinessName(src.billing_business_name)) {
+      throw new OrderPricingError(400, 'Enter the legal business name registered for this GSTIN.');
+    }
+  }
 
   return {
     firstName,
