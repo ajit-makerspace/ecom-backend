@@ -26,6 +26,12 @@ export function ensureLogisticsSchema() {
         client.release();
       }
     })().catch((err) => {
+      console.error('[Logistics] Schema migration error:', {
+        code: err?.code,
+        message: err?.message,
+        detail: err?.detail,
+        position: err?.position,
+      });
       ensurePromise = null;
       throw err;
     });

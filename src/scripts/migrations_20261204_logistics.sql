@@ -3,7 +3,32 @@
 -- src/services/logisticsSchema.js, or manually with:
 --   psql "$DATABASE_URL" -f src/scripts/migrations_20261204_logistics.sql
 
--- 1. Orders: lifecycle, packing, assignment and package details --------------
+-- 1. Orders: prerequisite + lifecycle, packing, assignment and package details
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS user_id UUID REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_phone VARCHAR(50);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_address TEXT DEFAULT '';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_city VARCHAR(100);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_state VARCHAR(100);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_postal_code VARCHAR(50);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_country VARCHAR(100) DEFAULT 'India';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS subtotal NUMERIC(10, 2) DEFAULT 0.00;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS shipping_fee NUMERIC(10, 2) DEFAULT 0.00;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS tax NUMERIC(10, 2) DEFAULT 0.00;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_method VARCHAR(50) DEFAULT 'Credit Card';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS notes TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS razorpay_order_id VARCHAR(255);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS razorpay_payment_id VARCHAR(255);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS razorpay_signature TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS requires_gst_invoice BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_gstin VARCHAR(15);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS billing_business_name VARCHAR(255);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS billing_address JSONB;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS place_of_supply_state_code VARCHAR(2);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS invoice_number VARCHAR(50);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS invoice_date TIMESTAMPTZ;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(64);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS shiprocket_order_id VARCHAR(100);
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS shiprocket_shipment_id VARCHAR(100);
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS shiprocket_awb_code VARCHAR(100);
@@ -27,7 +52,11 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS package_height_cm NUMERIC(8,2);
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS shiprocket_courier_id VARCHAR(100);
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS tracking_url TEXT;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS tracking_synced_at TIMESTAMPTZ;
-ALTER TABLE orders ALTER COLUMN tracking_status TYPE VARCHAR(100);
+DO $$ BEGIN
+  ALTER TABLE orders ALTER COLUMN tracking_status TYPE VARCHAR(100);
+EXCEPTION WHEN others THEN
+  NULL;
+END $$;
 
 -- Legacy "Shipped" is "In Transit" in the new lifecycle
 UPDATE orders SET status = 'In Transit', in_transit_at = COALESCE(in_transit_at, updated_at)
@@ -86,6 +115,15 @@ CREATE TABLE IF NOT EXISTS shipments (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_shipments_order_id ON shipments(order_id);
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS shiprocket_order_id VARCHAR(100);
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS shipment_id VARCHAR(100);
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS awb_code VARCHAR(100);
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS courier_id VARCHAR(100);
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS courier_name VARCHAR(150);
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS label_url TEXT;
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS status VARCHAR(50) NOT NULL DEFAULT 'ORDER_CREATED';
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE shipments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE shipments ADD COLUMN IF NOT EXISTS current_status VARCHAR(100);
 ALTER TABLE shipments ADD COLUMN IF NOT EXISTS current_status_code INTEGER;
 ALTER TABLE shipments ADD COLUMN IF NOT EXISTS current_location TEXT;
@@ -176,3 +214,23 @@ CREATE TABLE IF NOT EXISTS shiprocket_webhook_receipts (
   processed_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_shiprocket_webhook_receipts_awb ON shiprocket_webhook_receipts(awb_code);
+
+-- 9. Ensure payments table and columns exist for user/admin order queries ------
+CREATE TABLE IF NOT EXISTS payments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  provider VARCHAR(30) NOT NULL DEFAULT 'razorpay',
+  provider_order_id VARCHAR(100),
+  provider_payment_id VARCHAR(100),
+  amount BIGINT NOT NULL DEFAULT 0,
+  currency CHAR(3) NOT NULL DEFAULT 'INR',
+  status VARCHAR(30) NOT NULL DEFAULT 'PENDING',
+  payment_method VARCHAR(50),
+  failure_reason TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS provider_order_id VARCHAR(100);
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS provider_payment_id VARCHAR(100);
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS status VARCHAR(30) NOT NULL DEFAULT 'PENDING';
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
