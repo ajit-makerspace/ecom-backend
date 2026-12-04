@@ -281,6 +281,9 @@ class ShiprocketService {
   /**
    * Build the Shiprocket "create adhoc order" payload from an order.
    * `order` uses camelCase fields; `pkg` carries the real packed dimensions.
+   * Populates both billing_* and shipping_* fields (using `order.billingAddress`
+   * when supplied, otherwise mirroring shipping details) so Shiprocket never
+   * rejects or leaves addresses incomplete.
    * Throws (status 400) instead of inventing missing customer/address data.
    */
   buildOrderPayload(order, items = [], pkg = {}) {
@@ -304,29 +307,106 @@ class ShiprocketService {
       throw err;
     }
 
+    const splitName = (fullName) => {
+      const parts = String(fullName || '').trim().split(/\s+/).filter(Boolean);
+      return {
+        first: parts[0] || 'Customer',
+        last: parts.slice(1).join(' '),
+      };
+    };
+
+    const parseBilling = (raw) => {
+      if (!raw) return null;
+      if (typeof raw === 'object') return raw;
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (!trimmed) return null;
+        try {
+          const parsed = JSON.parse(trimmed);
+          return parsed && typeof parsed === 'object' ? parsed : { address_line_1: trimmed };
+        } catch {
+          return { address_line_1: trimmed };
+        }
+      }
+      return null;
+    };
+
     const orderDate = new Date(order.createdAt || Date.now());
     const pad = (n) => String(n).padStart(2, '0');
     const formattedDate = `${orderDate.getFullYear()}-${pad(orderDate.getMonth() + 1)}-${pad(orderDate.getDate())} ${pad(orderDate.getHours())}:${pad(orderDate.getMinutes())}`;
-    const nameParts = String(order.customerName).trim().split(/\s+/);
+    const shipName = splitName(order.customerName);
+    const shipAddress = String(order.shippingAddress).trim();
+    const shipAddress2 = String(order.shippingAddress2 || '').trim();
+    const shipCity = String(order.shippingCity).trim();
+    const shipState = String(order.shippingState).trim();
+    const shipCountry = String(order.shippingCountry || 'India').trim() || 'India';
+    const shipEmail = String(order.customerEmail).trim();
+
+    const rawBilling = parseBilling(order.billingAddress);
+    const bAddress = String(rawBilling?.address_line_1 || rawBilling?.addressLine1 || rawBilling?.address || '').trim();
+    const bAddress2 = String(rawBilling?.address_line_2 || rawBilling?.addressLine2 || '').trim();
+    const bCity = String(rawBilling?.city || '').trim();
+    const bState = String(rawBilling?.state || '').trim();
+    const bPincode = String(rawBilling?.postal_code || rawBilling?.postalCode || rawBilling?.zip || rawBilling?.pincode || '').replace(/\D/g, '');
+    const bCountry = String(rawBilling?.country || shipCountry).trim() || shipCountry;
+    const bPhoneRaw = String(rawBilling?.phone || rawBilling?.recipient_phone || '').replace(/\D/g, '').slice(-10);
+    const hasBillingAddress = Boolean(bAddress && bCity && bState && bPincode.length === 6);
+
+    const billName = hasBillingAddress
+      ? splitName(rawBilling?.recipient_name || rawBilling?.recipientName || order.billingBusinessName || order.customerName)
+      : shipName;
+    const billAddress = hasBillingAddress ? bAddress : shipAddress;
+    const billAddress2 = hasBillingAddress ? bAddress2 : shipAddress2;
+    const billCity = hasBillingAddress ? bCity : shipCity;
+    const billPincode = hasBillingAddress ? bPincode : pincode;
+    const billState = hasBillingAddress ? bState : shipState;
+    const billCountry = hasBillingAddress ? bCountry : shipCountry;
+    const billPhone = hasBillingAddress && bPhoneRaw.length === 10 ? bPhoneRaw : phone;
+
+    const norm = (v) => String(v || '').trim().toLowerCase();
+    const shippingIsBilling =
+      !hasBillingAddress ||
+      (norm(billAddress) === norm(shipAddress) &&
+        norm(billAddress2) === norm(shipAddress2) &&
+        norm(billCity) === norm(shipCity) &&
+        norm(billState) === norm(shipState) &&
+        billPincode === pincode &&
+        norm(billCountry) === norm(shipCountry) &&
+        billPhone === phone);
+
     const method = String(order.paymentMethod || '').toLowerCase();
     const isCod = method === 'cod' || method === 'cash on delivery';
+    const pickupLocation =
+      this._overrides['pickupLocation'] !== undefined
+        ? this._overrides['pickupLocation']
+        : (order.pickupLocation || this.pickupLocation);
 
     return {
       order_id: String(order.orderNumber || order.id),
       order_date: formattedDate,
-      pickup_location: this.pickupLocation,
+      pickup_location: pickupLocation,
       comment: `Order #${order.orderNumber || order.id}`,
-      billing_customer_name: nameParts[0],
-      billing_last_name: nameParts.slice(1).join(' '),
-      billing_address: String(order.shippingAddress).trim(),
-      billing_address_2: '',
-      billing_city: order.shippingCity,
-      billing_pincode: pincode,
-      billing_state: order.shippingState,
-      billing_country: order.shippingCountry || 'India',
-      billing_email: order.customerEmail,
-      billing_phone: phone,
-      shipping_is_billing: true,
+      billing_customer_name: billName.first,
+      billing_last_name: billName.last,
+      billing_address: billAddress,
+      billing_address_2: billAddress2,
+      billing_city: billCity,
+      billing_pincode: billPincode,
+      billing_state: billState,
+      billing_country: billCountry,
+      billing_email: shipEmail,
+      billing_phone: billPhone,
+      shipping_is_billing: shippingIsBilling,
+      shipping_customer_name: shipName.first,
+      shipping_last_name: shipName.last,
+      shipping_address: shipAddress,
+      shipping_address_2: shipAddress2,
+      shipping_city: shipCity,
+      shipping_pincode: pincode,
+      shipping_state: shipState,
+      shipping_country: shipCountry,
+      shipping_email: shipEmail,
+      shipping_phone: phone,
       order_items: items.map((it) => ({
         name: it.name || `Product ${it.productId}`,
         sku: it.sku || `SKU-${it.productId || it.id}`,
