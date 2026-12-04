@@ -344,6 +344,9 @@ export const updateAdminUserStatus = async (req, res) => {
     }
 
     const u = rows[0];
+    if (statusInt === 0) {
+      await tokenService.revokeAllUserTokens(1, id);
+    }
     return res.json({
       success: true,
       message: `Admin status updated to ${statusInt === 1 ? 'Active' : 'Inactive'}.`,
@@ -452,6 +455,14 @@ export const updateAdminUser = async (req, res) => {
     const { rows } = await db.query(query, values);
     const u = rows[0];
     const roleName = USER_TYPES[u.userType] || 'ADMIN';
+
+    if (
+      u.status === 0 ||
+      (password !== undefined && password !== null && String(password).trim().length > 0) ||
+      (userType !== undefined && parseInt(userType, 10) !== Number(existingUser.userType))
+    ) {
+      await tokenService.revokeAllUserTokens(1, id);
+    }
 
     return res.json({
       success: true,
