@@ -8,6 +8,8 @@ import {
   resolveValidatedOrderItems,
   calculateAuthoritativeShippingFee,
 } from '../../services/orderPricingService.js';
+import { withSavepoint, PAYMENT_UPSERT_CONFLICT } from '../../services/razorpayCheckoutService.js';
+import { recordOrderPlaced, ORDER_STATUS } from '../../services/orderLifecycleService.js';
 
 // Auto-migrate Razorpay & Delivery Date columns on orders table, and legacy order numbers
 async function ensureOrderColumns() {
@@ -196,14 +198,12 @@ export const placeOrder = async (req, res) => {
       }
     }
     if (userId && customerPhone) {
-      try {
-        await client.query(
+      await withSavepoint(client, 'sp_user_phone', () =>
+        client.query(
           `UPDATE users SET phone = $1, updated_at = NOW() WHERE id = $2 AND (phone IS NULL OR phone = '')`,
           [customerPhone, userId]
-        );
-      } catch (e) {
-        console.error('Error updating user phone in placeOrder:', e);
-      }
+        )
+      );
     }
 
     // 2. Insert into orders table
@@ -249,7 +249,9 @@ export const placeOrder = async (req, res) => {
     `;
 
     // Enforce server-side authoritative status (never trust client-supplied status or payment status)
-    const finalStatus = 'Pending';
+    // Every new order enters the lifecycle at Processing; logistics can only approve
+    // it for packing once payment_status is Paid.
+    const finalStatus = ORDER_STATUS.PROCESSING;
     const finalPaymentStatus = 'Pending';
     const rzpOrderId = null;
     const rzpPaymentId = null;
@@ -303,7 +305,7 @@ export const placeOrder = async (req, res) => {
 
     // If customer provided GST profile and is logged in, upsert into user_gst_numbers
     if (userId && customerGstin && billingBusinessName) {
-      try {
+      await withSavepoint(client, 'sp_gst_upsert', async () => {
         const countRes = await client.query(
           `SELECT COUNT(*) FROM user_gst_numbers WHERE user_id = $1 AND status = 1`,
           [userId]
@@ -338,10 +340,18 @@ export const placeOrder = async (req, res) => {
             shouldBeDefault,
           ]
         );
-      } catch (gstErr) {
-        console.warn('Could not upsert user_gst_numbers:', gstErr.message);
-      }
+      });
     }
+
+    await withSavepoint(client, 'sp_order_history', () =>
+      recordOrderPlaced(client, {
+        orderId: createdOrder.id,
+        status: finalStatus,
+        paymentStatus: finalPaymentStatus,
+        source: 'checkout',
+        note: `Payment method: ${String(finalPaymentMethod).trim()}`,
+      })
+    );
 
     // 3. Insert order items
     for (const item of validatedItems) {
@@ -372,7 +382,7 @@ export const placeOrder = async (req, res) => {
 
     // Insert payment record into payments table if online payment or provider IDs exist
     if (rzpOrderId || rzpPaymentId || finalPaymentMethod === 'Razorpay') {
-      try {
+      await withSavepoint(client, 'sp_pending_payment', async () => {
         const paymentStatus = finalPaymentStatus === 'Paid' ? 'SUCCESS' : 'PENDING';
         const amountInPaise = Math.round(totalAmount * 100);
         await client.query(
@@ -389,7 +399,7 @@ export const placeOrder = async (req, res) => {
             created_at,
             updated_at
           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW())
-          ON CONFLICT (order_id, provider, provider_order_id)
+          ${PAYMENT_UPSERT_CONFLICT}
           DO UPDATE SET
             provider_payment_id = COALESCE(EXCLUDED.provider_payment_id, payments.provider_payment_id),
             status = EXCLUDED.status,
@@ -406,9 +416,7 @@ export const placeOrder = async (req, res) => {
             null,
           ]
         );
-      } catch (payErr) {
-        console.error('Error logging payment to payments table:', payErr.message);
-      }
+      });
     }
 
     await client.query('COMMIT');
@@ -559,6 +567,11 @@ export const getUserOrders = async (req, res) => {
         o.shiprocket_courier_name AS "shiprocketCourierName",
         o.shipping_label_url AS "shippingLabelUrl",
         o.tracking_status AS "trackingStatus",
+        o.tracking_url AS "trackingUrl",
+        o.packed_at AS "packedAt",
+        o.in_transit_at AS "inTransitAt",
+        o.delivered_at AS "deliveredAt",
+        o.cancelled_at AS "cancelledAt",
         p.id AS "paymentId",
         p.provider_payment_id AS "paymentProviderPaymentId",
         p.status AS "paymentRecordStatus",
@@ -679,6 +692,11 @@ export const getUserOrderById = async (req, res) => {
         o.shiprocket_courier_name AS "shiprocketCourierName",
         o.shipping_label_url AS "shippingLabelUrl",
         o.tracking_status AS "trackingStatus",
+        o.tracking_url AS "trackingUrl",
+        o.packed_at AS "packedAt",
+        o.in_transit_at AS "inTransitAt",
+        o.delivered_at AS "deliveredAt",
+        o.cancelled_at AS "cancelledAt",
         p.id AS "paymentId",
         p.provider_payment_id AS "paymentProviderPaymentId",
         p.status AS "paymentRecordStatus",

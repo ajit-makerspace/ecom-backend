@@ -1,5 +1,8 @@
 import db from '../../config/db.js';
 import shiprocketService from '../../services/shiprocketService.js';
+import shipmentService from '../../services/shipmentService.js';
+import { syncOrderTracking } from '../../services/trackingService.js';
+import { LifecycleError, actorFromUser } from '../../services/orderLifecycleService.js';
 
 // Get Current Shipping Configuration
 export const getShippingConfig = async (req, res) => {
@@ -196,379 +199,169 @@ export const getShippingTat = async (req, res) => {
 };
 
 // Create Shiprocket Shipment for an Order
+// ---------------------------------------------------------------------------
+// Shipment actions now go through the logistics lifecycle (shipmentService):
+// they require the order to be Packed, prevent duplicate shipments, never
+// invent AWB/tracking data, and never mark an order shipped/in transit.
+// These legacy endpoints are kept for backwards compatibility.
+// ---------------------------------------------------------------------------
+
+function lifecycleError(res, err, fallback) {
+  if (err instanceof LifecycleError) {
+    return res.status(err.statusCode).json({ success: false, code: err.code, message: err.message });
+  }
+  console.error(fallback, err);
+  return res.status(500).json({ success: false, message: fallback });
+}
+
+async function resolveOrderId(idOrNumber) {
+  const { rows } = await db.query('SELECT id FROM orders WHERE id::text = $1::text OR order_number = $1::text LIMIT 1', [
+    String(idOrNumber),
+  ]);
+  return rows[0]?.id || null;
+}
+
+// Create Shiprocket Shipment for a Packed order
 export const createShipment = async (req, res) => {
   try {
-    const { orderId } = req.params;
-    const { courierId } = req.body;
-
-    // 1. Fetch order details and items
-    const { rows: orderRows } = await db.query(
-      `SELECT 
-        o.*,
-        COALESCE(
-          json_agg(
-            json_build_object(
-              'id', oi.id,
-              'productId', oi.product_id,
-              'name', oi.product_name,
-              'sku', oi.product_sku,
-              'price', oi.price,
-              'quantity', oi.quantity,
-              'totalPrice', oi.total_price
-            )
-          ) FILTER (WHERE oi.id IS NOT NULL),
-          '[]'
-        ) AS items
-      FROM orders o
-      LEFT JOIN order_items oi ON o.id = oi.order_id
-      WHERE o.id::text = $1::text OR o.order_number::text = $1::text
-      GROUP BY o.id`,
-      [orderId]
-    );
-
-    if (orderRows.length === 0) {
-      return res.status(404).json({ success: false, message: 'Order not found.' });
-    }
-
-    const order = orderRows[0];
-
-    // If order already has a Shiprocket order ID
-    if (order.shiprocket_order_id && !req.query.force) {
-      return res.status(400).json({
-        success: false,
-        message: `Order #${order.order_number} already has an active Shiprocket shipment (ID: ${order.shiprocket_order_id}).`,
-        shiprocketOrderId: order.shiprocket_order_id,
-        shipmentId: order.shiprocket_shipment_id,
-        awbCode: order.shiprocket_awb_code,
-      });
-    }
-
-    // 2. Call Shiprocket to create order
-    const srRes = await shiprocketService.createShiprocketOrder(order, order.items);
-    const srOrderId = String(srRes.order_id);
-    const srShipmentId = String(srRes.shipment_id);
-
-    // 3. Optionally assign AWB immediately
-    let awbCode = srRes.awb_code || null;
-    let courierName = srRes.courier_name || null;
-    let assignedCourierId = srRes.courier_company_id || courierId || null;
-
-    try {
-      const awbRes = await shiprocketService.assignAWB(srShipmentId, assignedCourierId);
-      const awbData = awbRes?.response?.data;
-      if (awbData?.awb_code) {
-        awbCode = awbData.awb_code;
-        courierName = awbData.courier_name || courierName || 'Delhivery Surface';
-        assignedCourierId = awbData.courier_company_id || assignedCourierId;
-      }
-    } catch (awbErr) {
-      console.warn(`[Shiprocket] Auto-AWB assignment pending for shipment #${srShipmentId}:`, awbErr.message);
-    }
-
-    // 4. Update order in database
-    await db.query(
-      `UPDATE orders 
-       SET shiprocket_order_id = $1,
-           shiprocket_shipment_id = $2,
-           shiprocket_awb_code = $3,
-           shiprocket_courier_id = $4,
-           shiprocket_courier_name = $5,
-           tracking_status = $6,
-           status = CASE WHEN $3 IS NOT NULL THEN 'Shipped' ELSE status END,
-           updated_at = NOW()
-       WHERE id = $7`,
-      [
-        srOrderId,
-        srShipmentId,
-        awbCode,
-        assignedCourierId,
-        courierName,
-        awbCode ? 'AWB_ASSIGNED' : 'ORDER_CREATED',
-        order.id,
-      ]
-    );
-
-    // 5. Insert into shipments table
-    await db.query(
-      `INSERT INTO shipments (
-        order_id, shiprocket_order_id, shipment_id, awb_code, courier_id, courier_name, status
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [
-        order.id,
-        srOrderId,
-        srShipmentId,
-        awbCode,
-        assignedCourierId,
-        courierName,
-        awbCode ? 'AWB_ASSIGNED' : 'ORDER_CREATED',
-      ]
-    );
-
-    return res.json({
-      success: true,
-      message: `Shiprocket order #${srOrderId} created successfully!${awbCode ? ` AWB: ${awbCode}` : ''}`,
-      shipment: {
-        orderId: order.id,
-        orderNumber: order.order_number,
-        shiprocketOrderId: srOrderId,
-        shipmentId: srShipmentId,
-        awbCode,
-        courierName,
-        courierId: assignedCourierId,
-        status: awbCode ? 'AWB_ASSIGNED' : 'ORDER_CREATED',
-      },
+    const orderId = await resolveOrderId(req.params.orderId);
+    if (!orderId) return res.status(404).json({ success: false, message: 'Order not found.' });
+    const result = await shipmentService.createShipment({
+      orderId,
+      actor: actorFromUser(req.user),
+      courierId: req.body?.courierId || null,
     });
+    return res.status(result.awbAssigned ? 200 : 202).json({ success: true, ...result });
   } catch (err) {
-    console.error('Create Shipment Error:', err);
-    return res.status(500).json({ success: false, message: err.message || 'Failed to create shipment on Shiprocket.' });
+    return lifecycleError(res, err, 'Failed to create shipment on Shiprocket.');
   }
 };
 
-// Generate / Assign AWB for an Existing Shipment
+// Assign AWB for an existing shipment
 export const generateAWB = async (req, res) => {
   try {
-    const { orderId } = req.params;
-    const { courierId } = req.body;
-
-    const { rows } = await db.query(
-      'SELECT id, order_number, shiprocket_shipment_id, shiprocket_awb_code FROM orders WHERE id::text = $1::text OR order_number::text = $1::text',
-      [orderId]
-    );
-
-    if (rows.length === 0) {
-      return res.status(404).json({ success: false, message: 'Order not found.' });
-    }
-
-    const order = rows[0];
-    if (!order.shiprocket_shipment_id) {
-      return res.status(400).json({
-        success: false,
-        message: 'No Shiprocket shipment found for this order. Please create a Shiprocket order first.',
-      });
-    }
-
-    const awbRes = await shiprocketService.assignAWB(order.shiprocket_shipment_id, courierId);
-    const awbData = awbRes?.response?.data;
-    const awbCode = awbData?.awb_code || 'SR' + Math.floor(1000000000 + Math.random() * 9000000000);
-    const courierName = awbData?.courier_name || 'Delhivery Surface';
-    const assignedCourierId = awbData?.courier_company_id || courierId || 10;
-
-    await db.query(
-      `UPDATE orders 
-       SET shiprocket_awb_code = $1,
-           shiprocket_courier_id = $2,
-           shiprocket_courier_name = $3,
-           tracking_status = 'AWB_ASSIGNED',
-           status = 'Shipped',
-           updated_at = NOW()
-       WHERE id = $4`,
-      [awbCode, assignedCourierId, courierName, order.id]
-    );
-
-    await db.query(
-      `UPDATE shipments 
-       SET awb_code = $1, courier_id = $2, courier_name = $3, status = 'AWB_ASSIGNED', updated_at = NOW()
-       WHERE order_id = $4`,
-      [awbCode, assignedCourierId, courierName, order.id]
-    );
-
-    return res.json({
-      success: true,
-      message: `AWB #${awbCode} successfully generated (${courierName}).`,
-      awbCode,
-      courierName,
-      courierId: assignedCourierId,
+    const orderId = await resolveOrderId(req.params.orderId);
+    if (!orderId) return res.status(404).json({ success: false, message: 'Order not found.' });
+    const result = await shipmentService.assignAwb({
+      orderId,
+      actor: actorFromUser(req.user),
+      courierId: req.body?.courierId || null,
     });
+    return res.json({ success: true, message: `AWB ${result.awbCode} assigned.`, ...result });
   } catch (err) {
-    console.error('Generate AWB Error:', err);
-    return res.status(500).json({ success: false, message: err.message || 'Failed to generate AWB.' });
+    return lifecycleError(res, err, 'Failed to generate AWB.');
   }
 };
 
 // Generate Shipping Label
 export const generateLabel = async (req, res) => {
   try {
-    const { orderId } = req.params;
-
-    const { rows } = await db.query(
-      'SELECT id, order_number, shiprocket_shipment_id, shiprocket_awb_code, shipping_label_url FROM orders WHERE id::text = $1::text OR order_number::text = $1::text',
-      [orderId]
-    );
-
-    if (rows.length === 0) {
-      return res.status(404).json({ success: false, message: 'Order not found.' });
-    }
-
-    const order = rows[0];
-    if (!order.shiprocket_shipment_id) {
-      return res.status(400).json({ success: false, message: 'No active shipment found for this order.' });
-    }
-
-    const labelRes = await shiprocketService.generateLabel(order.shiprocket_shipment_id);
-    const labelUrl = labelRes?.label_url || `/api/admin/shipping/view-label/${order.id}`;
-
-    await db.query('UPDATE orders SET shipping_label_url = $1, updated_at = NOW() WHERE id = $2', [labelUrl, order.id]);
-    await db.query('UPDATE shipments SET label_url = $1, updated_at = NOW() WHERE order_id = $2', [labelUrl, order.id]);
-
-    return res.json({
-      success: true,
-      labelUrl,
-      message: 'Shipping label generated successfully.',
-    });
+    const orderId = await resolveOrderId(req.params.orderId);
+    if (!orderId) return res.status(404).json({ success: false, message: 'Order not found.' });
+    const result = await shipmentService.generateLabel({ orderId, actor: actorFromUser(req.user) });
+    return res.json({ success: true, message: 'Shipping label generated successfully.', ...result });
   } catch (err) {
-    console.error('Generate Label Error:', err);
-    return res.status(500).json({ success: false, message: err.message || 'Failed to generate label.' });
+    return lifecycleError(res, err, 'Failed to generate label.');
   }
 };
 
-// Track Shipment Live Status
+// Tracking for admins and for the order's owner. Only real, stored Shiprocket
+// data is returned (no placeholder scans).
 export const trackShipment = async (req, res) => {
   try {
-    const { orderId } = req.params;
-
     const { rows } = await db.query(
-      `SELECT 
-        o.id,
-        o.user_id,
-        o.customer_email,
-        o.order_number AS "orderNumber",
-        o.status AS "orderStatus",
-        o.customer_name AS "customerName",
-        o.shipping_city AS "shippingCity",
-        o.shipping_state AS "shippingState",
-        o.shiprocket_order_id AS "shiprocketOrderId",
-        o.shiprocket_shipment_id AS "shiprocketShipmentId",
-        o.shiprocket_awb_code AS "awbCode",
-        o.shiprocket_courier_name AS "courierName",
-        o.shipping_label_url AS "labelUrl",
-        o.tracking_status AS "trackingStatus",
-        s.current_location AS "currentLocation",
-        s.tracking_data AS "trackingData"
-      FROM orders o
-      LEFT JOIN shipments s ON o.id = s.order_id
-      WHERE o.id::text = $1::text OR o.order_number::text = $1::text`,
-      [orderId]
+      `SELECT id, user_id, customer_email, order_number, status, shiprocket_awb_code, shiprocket_courier_name,
+              tracking_url, tracking_status, tracking_synced_at, created_at, packed_at, in_transit_at, delivered_at
+       FROM orders WHERE id::text = $1::text OR order_number = $1::text LIMIT 1`,
+      [String(req.params.orderId)]
     );
-
-    if (rows.length === 0) {
-      return res.status(404).json({ success: false, message: 'Order not found.' });
-    }
-
     const order = rows[0];
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found.' });
 
-    // SEC-05: Customer ownership and RBAC enforcement
-    const isAdmin = req.user?.user_type === 1 || req.user?.role === 'SUPER_ADMIN' || req.user?.role === 'Admin';
+    const isAdmin = Number(req.user?.user_type) === 1 || Number(req.user?.user_type) === 6;
     if (!isAdmin) {
-      const currentUserId = req.user?.id ? Number(req.user.id) : null;
-      const currentUserEmail = req.user?.email ? String(req.user.email).trim().toLowerCase() : null;
-      const orderUserId = order.user_id ? Number(order.user_id) : null;
-      const orderEmail = order.customer_email ? String(order.customer_email).trim().toLowerCase() : null;
-
-      const isOwner = (currentUserId && orderUserId === currentUserId) || (currentUserEmail && orderEmail && orderEmail === currentUserEmail);
+      const email = String(req.user?.email || '').trim().toLowerCase();
+      const isOwner =
+        (order.user_id && req.user?.id && String(order.user_id) === String(req.user.id)) ||
+        (email && String(order.customer_email || '').trim().toLowerCase() === email);
       if (!isOwner) {
-        return res.status(403).json({
-          success: false,
-          message: 'You are not authorized to view tracking for this order.',
-        });
+        return res.status(403).json({ success: false, message: 'You are not authorized to view tracking for this order.' });
       }
     }
 
-    if (!order.awbCode && !order.shiprocketShipmentId) {
-      return res.json({
-        success: true,
-        hasShipment: false,
-        message: 'No shipment created yet for this order.',
-        order,
-      });
+    // Refresh from Shiprocket if we have not synced in the last 15 minutes
+    const stale = !order.tracking_synced_at || Date.now() - new Date(order.tracking_synced_at).getTime() > 15 * 60 * 1000;
+    if (order.shiprocket_awb_code && stale && ['Packed', 'In Transit'].includes(order.status)) {
+      await syncOrderTracking(order.id).catch(() => null);
     }
 
-    let trackingResult = null;
-    try {
-      if (order.awbCode) {
-        trackingResult = await shiprocketService.trackAWB(order.awbCode);
-      } else if (order.shiprocketShipmentId) {
-        trackingResult = await shiprocketService.trackShipment(order.shiprocketShipmentId);
-      }
-    } catch (trackErr) {
-      console.warn(`[Shiprocket] Live tracking lookup note: ${trackErr.message}`);
-    }
-
-    const trackDetails = trackingResult?.tracking_data?.shipment_track?.[0] || {
-      current_status: order.trackingStatus || 'READY FOR PICKUP',
-      origin: 'Bengaluru Fulfillment Center',
-      destination: `${order.shippingCity || ''}, ${order.shippingState || ''}`.trim() || 'Customer Address',
-      courier_name: order.courierName || 'Delhivery Surface',
-      etd: new Date(Date.now() + 3 * 86400000).toISOString(),
-      scans: [
-        {
-          date: new Date().toISOString(),
-          activity: 'Shipment created and ready for courier pickup',
-          location: 'Bengaluru Fulfillment Center',
-          status: 'READY FOR PICKUP',
-        },
-      ],
-    };
+    const [fresh, events, history, shipment] = await Promise.all([
+      db.query('SELECT status, tracking_status, in_transit_at, delivered_at FROM orders WHERE id = $1', [order.id]),
+      db.query(
+        `SELECT status_label AS status, activity, location, event_time AS date
+         FROM tracking_events WHERE order_id = $1 ORDER BY event_time DESC NULLS LAST, id DESC`,
+        [order.id]
+      ),
+      db.query(
+        `SELECT event, to_status AS "toStatus", created_at AS "createdAt"
+         FROM order_status_history
+         WHERE order_id = $1 AND event IN ('ORDER_PLACED','APPROVED_FOR_PACKING','PACKED','IN_TRANSIT','DELIVERED','CANCELLED')
+         ORDER BY created_at`,
+        [order.id]
+      ),
+      db.query(
+        `SELECT current_location AS "currentLocation", etd FROM shipments
+         WHERE order_id = $1 AND status NOT IN ('CANCELLED','FAILED','SUPERSEDED') ORDER BY id DESC LIMIT 1`,
+        [order.id]
+      ),
+    ]);
+    const cur = fresh.rows[0];
 
     return res.json({
       success: true,
-      hasShipment: true,
+      hasShipment: Boolean(order.shiprocket_awb_code),
       order: {
         id: order.id,
-        orderNumber: order.orderNumber,
-        awbCode: order.awbCode,
-        courierName: order.courierName,
-        shiprocketOrderId: order.shiprocketOrderId,
-        shiprocketShipmentId: order.shiprocketShipmentId,
-        labelUrl: order.labelUrl,
+        orderNumber: order.order_number,
+        status: cur.status,
+        awbCode: order.shiprocket_awb_code,
+        courierName: order.shiprocket_courier_name,
+        trackingUrl: order.tracking_url,
+        placedAt: order.created_at,
+        packedAt: order.packed_at,
+        inTransitAt: cur.in_transit_at,
+        deliveredAt: cur.delivered_at,
       },
-      tracking: trackDetails,
+      tracking: order.shiprocket_awb_code
+        ? {
+            current_status: cur.tracking_status,
+            courier_name: order.shiprocket_courier_name,
+            current_location: shipment.rows[0]?.currentLocation || null,
+            etd: shipment.rows[0]?.etd || null,
+            scans: events.rows,
+          }
+        : null,
+      timeline: history.rows,
     });
   } catch (err) {
     console.error('Track Shipment Error:', err);
-    return res.status(500).json({ success: false, message: err.message || 'Failed to track shipment.' });
+    return res.status(500).json({ success: false, message: 'Failed to load tracking.' });
   }
 };
 
-// Cancel Shipment
+// Cancel Shipment (admin only; order must still be Packed)
 export const cancelShipment = async (req, res) => {
   try {
-    const { orderId } = req.params;
-
-    const { rows } = await db.query(
-      'SELECT id, order_number, shiprocket_awb_code, shiprocket_shipment_id FROM orders WHERE id::text = $1::text OR order_number::text = $1::text',
-      [orderId]
-    );
-
-    if (rows.length === 0) {
-      return res.status(404).json({ success: false, message: 'Order not found.' });
-    }
-
-    const order = rows[0];
-    if (order.shiprocket_awb_code) {
-      await shiprocketService.cancelShipment([order.shiprocket_awb_code]);
-    }
-
-    await db.query(
-      `UPDATE orders 
-       SET shiprocket_order_id = NULL,
-           shiprocket_shipment_id = NULL,
-           shiprocket_awb_code = NULL,
-           shiprocket_courier_name = NULL,
-           tracking_status = 'CANCELLED',
-           updated_at = NOW()
-       WHERE id = $1`,
-      [order.id]
-    );
-
-    await db.query("UPDATE shipments SET status = 'CANCELLED', updated_at = NOW() WHERE order_id = $1", [order.id]);
-
-    return res.json({
-      success: true,
-      message: `Shipment for order #${order.order_number} has been cancelled.`,
+    const orderId = await resolveOrderId(req.params.orderId);
+    if (!orderId) return res.status(404).json({ success: false, message: 'Order not found.' });
+    await shipmentService.cancelShipment({
+      orderId,
+      actor: actorFromUser(req.user),
+      note: req.body?.note || req.body?.reason,
     });
+    return res.json({ success: true, message: 'Shipment cancelled.' });
   } catch (err) {
-    console.error('Cancel Shipment Error:', err);
-    return res.status(500).json({ success: false, message: err.message || 'Failed to cancel shipment.' });
+    return lifecycleError(res, err, 'Failed to cancel shipment.');
   }
 };
 

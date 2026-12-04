@@ -6,7 +6,7 @@ import {
   getOrderPayments,
   recordPaymentFailure,
 } from '../../controllers/user/userPaymentController.js';
-import { optionalAuth } from '../../middleware/auth.js';
+import { optionalAuth, authenticateToken } from '../../middleware/auth.js';
 
 const router = express.Router();
 
@@ -20,9 +20,9 @@ router.post('/payment/razorpay/create-order', optionalAuth, createRazorpayOrder)
 router.post('/payment/razorpay/verify', optionalAuth, verifyRazorpayPayment);
 
 // Get payments by order ID
-router.get('/payment/order/:orderId', optionalAuth, getOrderPayments);
+router.get('/payment/order/:orderId', authenticateToken, getOrderPayments);
 
-// Record payment failure event
+// Record a client-side checkout failure (only affects unpaid checkouts)
 router.post('/payment/record-failure', optionalAuth, recordPaymentFailure);
 
 export default router;

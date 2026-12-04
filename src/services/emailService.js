@@ -1089,7 +1089,8 @@ export async function sendOrderStatusUpdateEmail(params) {
     },
   };
 
-  const config = STATUS_MAP[statusKey] || {
+  // 'In Transit' is the lifecycle name for what customers know as "shipped".
+  const config = STATUS_MAP[statusKey === 'in transit' ? 'shipped' : statusKey] || {
     subject: `Order Status: ${displayOrderNumber} - ${newStatus}`,
     title: `Order Status: ${newStatus}`,
     headline: `Status Updated to ${newStatus}`,
