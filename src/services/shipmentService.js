@@ -61,11 +61,12 @@ async function liveShipment(queryable, orderId, { forUpdate = false } = {}) {
 }
 
 function upstreamError(err, fallback) {
-  const detail =
-    err?.upstreamData?.message ||
-    (err?.upstreamData?.errors && JSON.stringify(err.upstreamData.errors)) ||
-    err?.message ||
-    fallback;
+  const rawErrors = err?.upstreamData?.errors;
+  const fieldErrors =
+    rawErrors && typeof rawErrors === 'object'
+      ? Object.values(rawErrors).flat().filter(Boolean).join('; ')
+      : '';
+  const detail = [err?.upstreamData?.message, fieldErrors].filter(Boolean).join(' — ') || err?.message || fallback;
   const status = err?.status === 400 || err?.status === 422 ? 400 : 502;
   return new LifecycleError(status, `Shiprocket: ${detail}`, 'SHIPROCKET_ERROR');
 }
@@ -158,6 +159,17 @@ export async function createShipment({ orderId, actor, courierId = null }) {
     client.release();
   }
 
+  // Resolve configured Shiprocket pickup location from the default active warehouse if available.
+  let pickupLocation = null;
+  try {
+    const whRes = await db.query(
+      'SELECT shiprocket_pickup_location FROM public.warehouse_locations WHERE is_default = TRUE AND is_active = TRUE LIMIT 1'
+    );
+    pickupLocation = whRes.rows[0]?.shiprocket_pickup_location?.trim() || null;
+  } catch {
+    // Fallback to shiprocketService.pickupLocation env/default
+  }
+
   // Phase 2: call Shiprocket outside the transaction.
   let created;
   try {
@@ -174,6 +186,9 @@ export async function createShipment({ orderId, actor, courierId = null }) {
         shippingState: order.shipping_state,
         shippingPostalCode: order.shipping_postal_code,
         shippingCountry: order.shipping_country,
+        billingBusinessName: order.billing_business_name,
+        billingAddress: order.billing_address,
+        pickupLocation,
         paymentMethod: order.payment_method,
         shippingFee: order.shipping_fee,
         subtotal: order.subtotal,

@@ -29,6 +29,7 @@ let orderId;
 
 // ---- Shiprocket mock ------------------------------------------------------
 const calls = [];
+const createPayloads = [];
 let trackResponse = null;
 let failCreate = false;
 let srSeq = 0;
@@ -40,6 +41,7 @@ function mockFetch(url, opts = {}) {
   calls.push(u);
   if (u.endsWith('/v1/external/auth/login')) return json({ token: 'qa-token' });
   if (u.endsWith('/v1/external/orders/create/adhoc')) {
+    if (opts.body) createPayloads.push(JSON.parse(String(opts.body)));
     if (failCreate) return json({ message: 'Pickup location not found' }, 422);
     srSeq++;
     return json({ order_id: 900000 + srSeq, shipment_id: 800000 + srSeq, status: 'NEW' });
@@ -85,7 +87,7 @@ async function webhook(payload, token = 'qa-webhook-token') {
   return call(logistics.trackingWebhook, { headers: { 'x-api-key': token }, rawBody, body: payload });
 }
 
-async function makePackedOrder() {
+async function makePackedOrder(extraBody = {}) {
   const r = await call(placeOrder, {
     body: {
       email: EMAIL,
@@ -98,6 +100,7 @@ async function makePackedOrder() {
       zip: '201309',
       paymentMethod: 'Direct bank transfer',
       items: [{ productId, quantity: 1 }],
+      ...extraBody,
     },
   });
   const id = r.body.order.id;
@@ -267,6 +270,19 @@ describe('Order tracking & logistics lifecycle', () => {
     assert.equal(r.body.result.awbCode, AWB);
     assert.equal(await statusOf(), 'Packed', 'a shipment API call alone must not mean In Transit');
 
+    const sent = createPayloads.at(-1);
+    assert.equal(sent.shipping_is_billing, true);
+    assert.equal(sent.billing_address, '7 Warehouse Road');
+    assert.equal(sent.billing_city, 'Noida');
+    assert.equal(sent.billing_state, 'Uttar Pradesh');
+    assert.equal(sent.billing_pincode, '201309');
+    assert.equal(sent.shipping_address, '7 Warehouse Road');
+    assert.equal(sent.shipping_city, 'Noida');
+    assert.equal(sent.shipping_state, 'Uttar Pradesh');
+    assert.equal(sent.shipping_pincode, '201309');
+    assert.equal(sent.shipping_customer_name, 'QA');
+    assert.equal(sent.shipping_phone, '9000000009');
+
     const d = await detail(admin);
     assert.equal(d.body.order.awbCode, AWB);
     assert.match(d.body.order.trackingUrl, new RegExp(AWB));
@@ -400,6 +416,41 @@ describe('Order tracking & logistics lifecycle', () => {
     const after = await db.query('SELECT stock, (SELECT payment_status FROM orders WHERE id = $2) AS ps FROM products WHERE id = $1', [productId, id]);
     assert.equal(after.rows[0].stock, stock0 + 1);
     assert.equal(after.rows[0].ps, 'Refund Pending');
+  });
+
+  test('distinct billing address maps to billing_* and sets shipping_is_billing false', async () => {
+    const id = await makePackedOrder({
+      requires_gst_invoice: true,
+      customer_gstin: '09AAACR5055K1Z5',
+      billing_business_name: 'Makerspace Billing Co',
+      billing_address: {
+        recipient_name: 'Billing Desk',
+        phone: '9888888888',
+        address_line_1: '99 Corporate Tower',
+        address_line_2: 'Floor 4',
+        city: 'Gurugram',
+        state: 'Haryana',
+        postal_code: '122001',
+        country: 'India',
+      },
+    });
+    const r = await call(logistics.runOrderAction, { user: admin, params: { id: String(id), action: 'create_shipment' } });
+    assert.equal(r.statusCode, 200, JSON.stringify(r.body));
+    const sent = createPayloads.at(-1);
+    assert.equal(sent.shipping_is_billing, false);
+    assert.equal(sent.billing_customer_name, 'Billing');
+    assert.equal(sent.billing_last_name, 'Desk');
+    assert.equal(sent.billing_address, '99 Corporate Tower');
+    assert.equal(sent.billing_address_2, 'Floor 4');
+    assert.equal(sent.billing_city, 'Gurugram');
+    assert.equal(sent.billing_state, 'Haryana');
+    assert.equal(sent.billing_pincode, '122001');
+    assert.equal(sent.billing_phone, '9888888888');
+    assert.equal(sent.shipping_address, '7 Warehouse Road');
+    assert.equal(sent.shipping_city, 'Noida');
+    assert.equal(sent.shipping_state, 'Uttar Pradesh');
+    assert.equal(sent.shipping_pincode, '201309');
+    assert.equal(sent.shipping_phone, '9000000009');
   });
 
   test('summary counts reflect the lifecycle', async () => {
