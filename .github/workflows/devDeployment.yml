@@ -1,0 +1,226 @@
+
+name: Deploy E-commerce Backend
+
+on:
+  push:
+    branches:
+      - development
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target Environment'
+        required: true
+        default: 'testing'
+        type: choice
+        options:
+          - testing
+          - production
+
+concurrency:
+  group: ecommerce-backend-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy Backend
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Validate Backend
+        run: |
+          test -f package.json
+          test -f package-lock.json
+          test -f src/server.js
+          node --check src/server.js
+
+      - name: Prepare Environment Secrets
+        id: prep_env
+        env:
+          TARGET_ENV: ${{ inputs.environment || 'testing' }}
+          TEST_ENV: ${{ secrets.BACKEND_ENV_TEST || secrets.SERVER_ENV_TEST || secrets.SERVER_ENV }}
+          PROD_ENV: ${{ secrets.BACKEND_ENV_PROD || secrets.SERVER_ENV_PROD || secrets.SERVER_ENV }}
+        run: |
+          if [ "$TARGET_ENV" = "production" ] && [ -n "$PROD_ENV" ]; then
+            SELECTED_ENV="$PROD_ENV"
+          else
+            SELECTED_ENV="$TEST_ENV"
+          fi
+          if [ -n "$SELECTED_ENV" ]; then
+            B64=$(printf '%s' "$SELECTED_ENV" | base64 | tr -d '\r\n')
+          else
+            B64=""
+          fi
+          echo "b64=$B64" >> "$GITHUB_OUTPUT"
+          echo "env_name=$TARGET_ENV" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          ENV_B64: ${{ steps.prep_env.outputs.b64 }}
+          ENV_NAME: ${{ steps.prep_env.outputs.env_name }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          password: ${{ secrets.SERVER_PASS }}
+          key: ${{ secrets.SERVER_KEY }}
+          port: 22
+          timeout: 30s
+          command_timeout: 10m
+          envs: ENV_B64,ENV_NAME,REPO_URL
+          script: |
+            set -eu
+
+            # Target configuration for dev vs prod isolation
+            if [ "$ENV_NAME" = "production" ]; then
+              APP_DIR="/var/www/shop-prod/ecom-backend"
+              APP_NAME="ecom-backend-prod"
+              APP_PORT="3056"
+            else
+              APP_DIR="/var/www/shop/ecom-backend"
+              APP_NAME="ecom-backend-test"
+              APP_PORT="3058"
+            fi
+            BRANCH="${{ github.ref_name }}"
+
+            echo "Starting e-commerce backend deployment for $ENV_NAME (branch: $BRANCH)..."
+
+            mkdir -p "$(dirname "$APP_DIR")"
+
+            if [ ! -d "$APP_DIR/.git" ]; then
+              if [ -d "$APP_DIR" ] && [ -n "$(ls -A "$APP_DIR" 2>/dev/null)" ]; then
+                echo "ERROR: Directory exists but is not a Git repository: $APP_DIR"
+                exit 1
+              fi
+
+              echo "Cloning repository..."
+              git clone --branch "$BRANCH" "$REPO_URL" "$APP_DIR"
+            else
+              cd "$APP_DIR"
+              echo "Updating repository..."
+              git fetch origin "$BRANCH"
+              git reset --hard "origin/$BRANCH"
+            fi
+
+            cd "$APP_DIR"
+
+            test -f package.json || {
+              echo "ERROR: package.json missing"
+              exit 1
+            }
+
+            test -f package-lock.json || {
+              echo "ERROR: package-lock.json missing"
+              exit 1
+            }
+
+            test -f src/server.js || {
+              echo "ERROR: src/server.js missing"
+              exit 1
+            }
+
+            echo "Configuring environment for $ENV_NAME..."
+            umask 077
+            if [ -n "${ENV_B64:-}" ]; then
+              echo "Writing environment files from GitHub Secrets..."
+              if [ "$ENV_NAME" = "production" ]; then
+                printf '%s' "$ENV_B64" | base64 -d > .env.production
+                chmod 600 .env.production
+                cp .env.production .env
+              else
+                printf '%s' "$ENV_B64" | base64 -d > .env.testing
+                chmod 600 .env.testing
+                cp .env.testing .env
+              fi
+            elif [ ! -f .env.production ] && [ ! -f .env ]; then
+              echo "ERROR: .env file is missing and no environment secret is configured!"
+              exit 1
+            fi
+
+            echo "Installing production dependencies..."
+            npm ci --omit=dev
+
+            echo "Validating backend..."
+            node --check src/server.js
+
+            # Clean up existing PM2 process for this app or legacy process names
+            echo "Stopping previous PM2 backend instances for $APP_NAME..."
+            if pm2 describe "$APP_NAME" >/dev/null 2>&1; then
+              echo "Removing existing PM2 process: $APP_NAME"
+              pm2 delete "$APP_NAME" || true
+            fi
+            if pm2 describe "ecommerce-backend-test" >/dev/null 2>&1; then
+              echo "Removing legacy PM2 process: ecommerce-backend-test"
+              pm2 delete "ecommerce-backend-test" || true
+            fi
+
+            # Verify that the target port is free
+            echo "Verifying port $APP_PORT..."
+            if ss -lnt "sport = :$APP_PORT" | grep -q LISTEN; then
+              echo "Waiting for port $APP_PORT to clear..."
+              sleep 3
+              if ss -lnt "sport = :$APP_PORT" | grep -q LISTEN; then
+                echo "ERROR: Port $APP_PORT is occupied by an unmanaged process."
+                ss -lntp "sport = :$APP_PORT" || true
+                exit 1
+              fi
+            fi
+
+            echo "Starting backend ($APP_NAME on port $APP_PORT)..."
+            PORT="$APP_PORT" pm2 start src/server.js \
+              --name "$APP_NAME" \
+              --update-env
+
+            pm2 save
+
+            sleep 5
+
+            echo "Checking application status..."
+
+            STATUS="$(pm2 jlist | node -e '
+              let data = "";
+              process.stdin.on("data", chunk => data += chunk);
+              process.stdin.on("end", () => {
+                const apps = JSON.parse(data);
+                const app = apps.find(p => p.name === "'"$APP_NAME"'");
+                console.log(app ? app.pm2_env.status : "missing");
+              });
+            ')"
+
+            pm2 status "$APP_NAME"
+
+            if [ "$STATUS" != "online" ]; then
+              echo "ERROR: Application status is $STATUS."
+              pm2 logs "$APP_NAME" --lines 50 --nostream || true
+              exit 1
+            fi
+
+            if ! ss -lnt "sport = :$APP_PORT" | grep -q LISTEN; then
+              echo "ERROR: Nothing is listening on port $APP_PORT."
+              pm2 logs "$APP_NAME" --lines 50 --nostream || true
+              exit 1
+            fi
+
+            echo "Checking HTTP response..."
+
+            if ! curl --fail --silent --show-error \
+              --max-time 10 \
+              "http://127.0.0.1:$APP_PORT/health" \
+              -o /dev/null; then
+              echo "WARNING: HTTP check on /health failed."
+              echo "Check the backend routes and logs."
+              pm2 logs "$APP_NAME" --lines 30 --nostream || true
+            fi
+
+            echo "Deployment completed."
+            ss -lntp "sport = :$APP_PORT" || true
+            pm2 status "$APP_NAME"

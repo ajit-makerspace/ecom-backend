@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import './config/env.js';
 import express from 'express';
 import cors from 'cors';
 import rateLimit from 'express-rate-limit';
@@ -26,7 +26,8 @@ import warehouseRoutes from './routes/admin/warehouseRoutes.js';
 import blogsRoutes from './routes/admin/blogsRoutes.js';
 import adminPrototypeRoutes from './routes/admin/adminPrototypeRoutes.js';
 import adminPrintRequestRoutes from './routes/admin/adminPrintRequestRoutes.js';
-
+import adminPrintMaterialRoutes from './routes/admin/printMaterialRoutes.js'
+import userMaterialRoute from "./routes/user/userMaterialRoute.js";
 
 import userAuthRoutes from './routes/user/userAuthRoutes.js';
 import userProductRoutes from './routes/user/userProductRoutes.js';
@@ -66,13 +67,27 @@ const allowedOrigins = [
   'http://localhost:3000',
   'http://localhost:3001',
   'http://localhost:3005',
+  'http://localhost:3013',
   'http://localhost:3014',
   'http://localhost:3015',
+  'http://localhost:3016',
+  'http://localhost:3017',
+  'http://localhost:3055',
+  'http://localhost:3056',
+  'http://localhost:3057',
+  'http://localhost:3058',
   'http://127.0.0.1:3000',
   'http://127.0.0.1:3001',
   'http://127.0.0.1:3005',
+  'http://127.0.0.1:3013',
   'http://127.0.0.1:3014',
   'http://127.0.0.1:3015',
+  'http://127.0.0.1:3016',
+  'http://127.0.0.1:3017',
+  'http://127.0.0.1:3055',
+  'http://127.0.0.1:3056',
+  'http://127.0.0.1:3057',
+  'http://127.0.0.1:3058',
   'https://makerspaceshop.com',
   'https://www.makerspaceshop.com',
   'https://test.makerspaceshop.com',
@@ -236,6 +251,11 @@ app.get(['/api/product-images/:id', '/api/product-images/file/:filename'], async
         folder: file.folder,
       });
       if (data) {
+        if (req.query.download === 'true' || req.query.download === '1') {
+          const downloadName = file.original_name || file.filename || `file-${param}`;
+          res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(downloadName)}"`);
+        }
+
         return sendFileBuffer(res, data, file.filename, req.headers.range, file.mime_type);
       }
     }
@@ -265,19 +285,30 @@ app.get(['/api/product-images/:id', '/api/product-images/file/:filename'], async
 app.get('/api/media/:id', async (req, res) => {
   try {
     const { id } = req.params;
+
+    // Reject path traversal, absolute paths, or null bytes
+    if (!id || id.includes('..') || path.isAbsolute(id) || id.includes('\0')) {
+      return res.status(400).send('Invalid media identifier');
+    }
+
     const isNumeric = /^\d+$/.test(id);
     const query = isNumeric
-      ? 'SELECT mime_type, data, storage_type, storage_path, filename, folder, file_size FROM media_files WHERE id = $1'
-      : 'SELECT mime_type, data, storage_type, storage_path, filename, folder, file_size FROM media_files WHERE filename = $1 LIMIT 1';
+      ? 'SELECT mime_type, data, storage_type, storage_path, filename, folder, file_size, original_name FROM media_files WHERE id = $1'
+      : 'SELECT mime_type, data, storage_type, storage_path, filename, folder, file_size, original_name FROM media_files WHERE filename = $1 LIMIT 1';
     const { rows } = await db.query(query, [id]);
 
     if (rows.length === 0) {
-      // Direct local file fallback in internal-files
+      // Direct local file fallback in internal-files (strictly confined to internalFilesDir)
       const internalFilesDir = storageService.getInternalFilesDir();
-      const directLocalPath = path.join(internalFilesDir, id);
-      if (fs.existsSync(directLocalPath)) {
-        const data = await fs.promises.readFile(directLocalPath);
-        return sendFileBuffer(res, data, id, req.headers.range);
+      const directLocalPath = storageService.safePathResolve(internalFilesDir, id);
+      if (directLocalPath && fs.existsSync(directLocalPath)) {
+        try {
+          const stat = await fs.promises.stat(directLocalPath);
+          if (stat.isFile()) {
+            const data = await fs.promises.readFile(directLocalPath);
+            return sendFileBuffer(res, data, path.basename(id), req.headers.range);
+          }
+        } catch {}
       }
       const placeholderSvg = Buffer.from(
         `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="60" viewBox="0 0 180 60"><rect width="100%" height="100%" fill="#f8fafc" rx="6" stroke="#e2e8f0" stroke-width="1"/><text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="600" fill="#94a3b8">Not Found</text></svg>`
@@ -312,6 +343,11 @@ app.get('/api/media/:id', async (req, res) => {
       return sendFileBuffer(res, placeholderSvg, `${file.filename || id}.svg`, req.headers.range, 'image/svg+xml');
     }
 
+    if (req.query.download === 'true' || req.query.download === '1') {
+      const downloadName = file.original_name || file.filename || `file-${id}`;
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(downloadName)}"`);
+    }
+
     return sendFileBuffer(res, data, file.filename, req.headers.range, file.mime_type);
   } catch (err) {
     console.error('Serve Media Error:', err);
@@ -326,21 +362,35 @@ app.use('/uploads', express.static(UPLOADS_DIR));
 app.get('/uploads/*', async (req, res, next) => {
   try {
     const rawPath = req.params[0] || '';
+    if (!rawPath || rawPath.includes('..') || path.isAbsolute(rawPath) || rawPath.includes('\0')) {
+      return res.status(400).send('Invalid file path');
+    }
+
     const filename = path.basename(rawPath);
-    if (!filename) return next();
+    if (!filename || filename === '.' || filename === '..') return next();
 
     // 1. Check local /internal-files directory first
     const internalFilesDir = storageService.getInternalFilesDir();
-    const localInternalPath = path.join(internalFilesDir, rawPath);
-    const altInternalPath = path.join(internalFilesDir, filename);
+    const localInternalPath = storageService.safePathResolve(internalFilesDir, rawPath);
+    const altInternalPath = storageService.safePathResolve(internalFilesDir, filename);
 
-    if (fs.existsSync(localInternalPath)) {
-      const data = await fs.promises.readFile(localInternalPath);
-      return sendFileBuffer(res, data, filename, req.headers.range);
+    if (localInternalPath && fs.existsSync(localInternalPath)) {
+      try {
+        const stat = await fs.promises.stat(localInternalPath);
+        if (stat.isFile()) {
+          const data = await fs.promises.readFile(localInternalPath);
+          return sendFileBuffer(res, data, filename, req.headers.range);
+        }
+      } catch {}
     }
-    if (fs.existsSync(altInternalPath)) {
-      const data = await fs.promises.readFile(altInternalPath);
-      return sendFileBuffer(res, data, filename, req.headers.range);
+    if (altInternalPath && fs.existsSync(altInternalPath)) {
+      try {
+        const stat = await fs.promises.stat(altInternalPath);
+        if (stat.isFile()) {
+          const data = await fs.promises.readFile(altInternalPath);
+          return sendFileBuffer(res, data, filename, req.headers.range);
+        }
+      } catch {}
     }
 
     // 2. Check PostgreSQL media_files table metadata (resolves from /internal-files or FTP)
@@ -419,6 +469,7 @@ app.use(
 app.use('/api/admin/auth', authLimiter, authRoutes);
 
 app.use('/api/admin', adminPrintRequestRoutes);
+app.use('/api/admin', adminPrintMaterialRoutes);
 app.use('/api/admin', adminPrototypeRoutes);
 app.use('/api/admin', moduleRoutes);
 app.use('/api/admin', categoryRoutes);
@@ -435,6 +486,7 @@ app.use('/api/admin', customerLogoRoutes);
 app.use('/api/admin', competitionRoutes);
 app.use('/api/admin', warehouseRoutes);
 app.use('/api/admin', blogsRoutes);
+app.use('/api/admin', userEnquiryRoutes);
 app.use('/api', shippingRoutes);
 app.use('/api', printRequestRoutes);
 
@@ -453,6 +505,8 @@ app.use('/api/user', userCompetitionRoute);
 app.use('/api/user', userPrintRequestRoutes);
 app.use('/api/user', userBlogsRoute);
 app.use('/api/user', printRequestPaymentRoutes);
+app.use('/api/user', userMaterialRoute);
+
 
 
 // Universal Refresh & Logout API Endpoints

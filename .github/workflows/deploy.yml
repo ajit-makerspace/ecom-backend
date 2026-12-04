@@ -1,17 +1,15 @@
-
 name: Deploy E-commerce Backend
 
 on:
   push:
     branches:
       - main
-      - development
   workflow_dispatch:
     inputs:
       environment:
         description: 'Target Environment'
         required: true
-        default: 'testing'
+        default: 'production'
         type: choice
         options:
           - testing
@@ -46,15 +44,23 @@ jobs:
       - name: Prepare Environment Secrets
         id: prep_env
         env:
-          TARGET_ENV: ${{ inputs.environment || 'testing' }}
-          TEST_ENV: ${{ secrets.SERVER_ENV_TEST || secrets.SERVER_ENV }}
-          PROD_ENV: ${{ secrets.SERVER_ENV_PROD || secrets.SERVER_ENV }}
+          INPUT_ENV: ${{ inputs.environment }}
+          REF_NAME: ${{ github.ref }}
+          TEST_ENV: ${{ secrets.BACKEND_ENV_TEST || secrets.SERVER_ENV_TEST || secrets.SERVER_ENV }}
+          PROD_ENV: ${{ secrets.BACKEND_ENV_PROD || secrets.SERVER_ENV_PROD || secrets.SERVER_ENV }}
         run: |
+          if [ "$INPUT_ENV" = "production" ] || [ "$REF_NAME" = "refs/heads/main" ]; then
+            TARGET_ENV="production"
+          else
+            TARGET_ENV="${INPUT_ENV:-testing}"
+          fi
+
           if [ "$TARGET_ENV" = "production" ] && [ -n "$PROD_ENV" ]; then
             SELECTED_ENV="$PROD_ENV"
           else
             SELECTED_ENV="$TEST_ENV"
           fi
+
           if [ -n "$SELECTED_ENV" ]; then
             B64=$(printf '%s' "$SELECTED_ENV" | base64 | tr -d '\r\n')
           else
@@ -81,14 +87,21 @@ jobs:
           script: |
             set -eu
 
-            APP_DIR="/var/www/shop/ecom-backend"
-            APP_NAME="ecommerce-backend"
+            # Target configuration for dev vs prod isolation
+            if [ "$ENV_NAME" = "production" ]; then
+              APP_DIR="/var/www/shop-prod/ecom-backend"
+              APP_NAME="ecom-backend-prod"
+              APP_PORT="3056"
+            else
+              APP_DIR="/var/www/shop/ecom-backend"
+              APP_NAME="ecom-backend-test"
+              APP_PORT="3058"
+            fi
             BRANCH="${{ github.ref_name }}"
-            APP_PORT="3014"
 
             echo "Starting e-commerce backend deployment for $ENV_NAME (branch: $BRANCH)..."
 
-            mkdir -p /var/www/shop
+            mkdir -p "$(dirname "$APP_DIR")"
 
             if [ ! -d "$APP_DIR/.git" ]; then
               if [ -d "$APP_DIR" ] && [ -n "$(ls -A "$APP_DIR" 2>/dev/null)" ]; then
@@ -122,14 +135,21 @@ jobs:
               exit 1
             }
 
-            echo "Configuring production environment..."
+            echo "Configuring environment for $ENV_NAME..."
             umask 077
             if [ -n "${ENV_B64:-}" ]; then
-              echo "Writing .env from GitHub Secret..."
-              printf '%s' "$ENV_B64" | base64 -d > .env
-              chmod 600 .env
-            elif [ ! -f .env ]; then
-              echo "ERROR: .env file is missing and SERVER_ENV secret is not configured!"
+              echo "Writing environment files from GitHub Secrets..."
+              if [ "$ENV_NAME" = "production" ]; then
+                printf '%s' "$ENV_B64" | base64 -d > .env.production
+                chmod 600 .env.production
+                cp .env.production .env
+              else
+                printf '%s' "$ENV_B64" | base64 -d > .env.testing
+                chmod 600 .env.testing
+                cp .env.testing .env
+              fi
+            elif [ ! -f .env.production ] && [ ! -f .env ]; then
+              echo "ERROR: .env file is missing and no environment secret is configured!"
               exit 1
             fi
 
@@ -139,57 +159,38 @@ jobs:
             echo "Validating backend..."
             node --check src/server.js
 
-            echo "Checking port $APP_PORT..."
-
+            # Clean up existing PM2 process for this app or legacy un-suffixed process name
+            echo "Stopping previous PM2 backend instances for $APP_NAME..."
             if pm2 describe "$APP_NAME" >/dev/null 2>&1; then
-              echo "Existing PM2 application found."
+              echo "Removing existing PM2 process: $APP_NAME"
+              pm2 delete "$APP_NAME" || true
+            fi
+            if [ "$ENV_NAME" = "production" ] && pm2 describe "ecommerce-backend" >/dev/null 2>&1; then
+              echo "Removing legacy PM2 process: ecommerce-backend"
+              pm2 delete "ecommerce-backend" || true
+            fi
+            if [ "$ENV_NAME" = "production" ] && pm2 describe "ecom-backend" >/dev/null 2>&1; then
+              echo "Removing legacy PM2 process: ecom-backend"
+              pm2 delete "ecom-backend" || true
+            fi
 
-              APP_PID="$(pm2 pid "$APP_NAME" | head -n 1 | tr -d '[:space:]')"
-
-              LISTENER_PIDS="$(
-                ss -lntp "sport = :$APP_PORT" 2>/dev/null |
-                grep -oE 'pid=[0-9]+' |
-                cut -d= -f2 |
-                sort -u || true
-              )"
-
-              if [ -n "$LISTENER_PIDS" ]; then
-                MATCH=0
-
-                for PID in $LISTENER_PIDS; do
-                  if [ "$PID" = "$APP_PID" ]; then
-                    MATCH=1
-                  fi
-                done
-
-                if [ "$MATCH" -ne 1 ]; then
-                  echo "ERROR: Port $APP_PORT belongs to a different process."
-                  echo "PM2 PID: $APP_PID"
-                  echo "Listener PID(s): $LISTENER_PIDS"
-                  echo "No process was terminated."
-                  exit 1
-                fi
-              fi
-
-              echo "Restarting existing PM2 application..."
-              PORT="$APP_PORT" pm2 restart "$APP_NAME" --update-env
-
-            else
-              echo "PM2 application not found."
-
+            # Verify that the target port is free
+            echo "Verifying port $APP_PORT..."
+            if ss -lnt "sport = :$APP_PORT" | grep -q LISTEN; then
+              echo "Waiting for port $APP_PORT to clear..."
+              sleep 3
               if ss -lnt "sport = :$APP_PORT" | grep -q LISTEN; then
-                echo "ERROR: Port $APP_PORT is already occupied."
+                echo "ERROR: Port $APP_PORT is occupied by an unmanaged process."
                 ss -lntp "sport = :$APP_PORT" || true
                 exit 1
               fi
-
-              echo "Starting application..."
-              PORT="$APP_PORT" pm2 start src/server.js \
-                --name "$APP_NAME" \
-                --update-env
             fi
 
-            echo "Saving PM2 process list..."
+            echo "Starting backend ($APP_NAME on port $APP_PORT)..."
+            PORT="$APP_PORT" pm2 start src/server.js \
+              --name "$APP_NAME" \
+              --update-env
+
             pm2 save
 
             sleep 5
@@ -201,7 +202,7 @@ jobs:
               process.stdin.on("data", chunk => data += chunk);
               process.stdin.on("end", () => {
                 const apps = JSON.parse(data);
-                const app = apps.find(p => p.name === "ecommerce-backend");
+                const app = apps.find(p => p.name === "'"$APP_NAME"'");
                 console.log(app ? app.pm2_env.status : "missing");
               });
             ')"

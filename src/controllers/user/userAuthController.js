@@ -185,14 +185,24 @@ export const loginUser = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Email and password are required.' });
     }
 
-    const cleanEmail = String(email).toLowerCase().trim();
+    const cleanInput = String(email).trim();
+    const cleanEmail = cleanInput.toLowerCase();
     const cleanPassword = String(password).trim();
+
+    // Support flexible login: by email, by phone number, or by username/email-prefix
+    const sanitizedDigits = cleanInput.replace(/\D/g, '');
+    const phoneLookup = sanitizedDigits.length >= 7 ? sanitizedDigits.replace(/^91/, '') : '';
 
     const { rows } = await db.query(
       `SELECT id, email, password_hash, first_name, last_name, phone, gender, date_of_birth, status, profile_image_url
        FROM users
-       WHERE LOWER(email) = $1`,
-      [cleanEmail]
+       WHERE LOWER(email) = $1
+          OR phone = $1
+          OR (LENGTH($2) >= 7 AND REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+91', '') = $2)
+          OR (LOWER(email) LIKE $1 || '@%' AND $1 != '')
+       ORDER BY (LOWER(email) = $1) DESC
+       LIMIT 1`,
+      [cleanEmail, phoneLookup]
     );
 
     if (rows.length === 0) {
@@ -206,7 +216,7 @@ export const loginUser = async (req, res) => {
     }
 
     // Verify bcrypt hash securely
-    const isPasswordValid = await bcrypt.compare(cleanPassword, user.password_hash);
+    const isPasswordValid = await bcrypt.compare(cleanPassword, user.password_hash || '');
     if (!isPasswordValid) {
       return res.status(401).json({ success: false, message: 'Invalid email or password.' });
     }
@@ -332,24 +342,35 @@ export const sendLoginOtp = async (req, res) => {
     );
 
     // Send email using SMTP
+    let emailSent = false;
     try {
       await emailService.sendLoginOtpEmail({
         email: cleanEmail,
         otp: otpCode,
         firstName,
       });
+      emailSent = true;
     } catch (smtpError) {
-      console.error('SMTP Delivery Error in sendLoginOtp:', smtpError);
-      return res.status(500).json({
-        success: false,
-        message: 'Could not deliver verification email. Please check your email address and try again.',
-      });
+      console.warn('SMTP Notice in sendLoginOtp:', smtpError.message);
+      if (process.env.NODE_ENV === 'production') {
+        return res.status(500).json({
+          success: false,
+          message: 'Could not deliver verification email. Please check your email address and try again.',
+        });
+      }
     }
 
-    return res.json({
+    const responsePayload = {
       success: true,
       message: `A 6-digit login verification code has been sent to ${cleanEmail}.`,
-    });
+    };
+
+    // Server-side audit log for local development troubleshooting (never exposed over client HTTP)
+    if (process.env.NODE_ENV !== 'production' || !emailSent) {
+      console.log(`[AUTH OTP AUDIT] Login OTP generated for ${cleanEmail}: ${otpCode}`);
+    }
+
+    return res.json(responsePayload);
   } catch (err) {
     console.error('Send Login OTP Error:', err);
     return res.status(500).json({ success: false, message: err.message || 'Server error generating login code.' });
@@ -658,8 +679,14 @@ export const googleLoginUser = async (req, res) => {
       const expectedClientId =
         process.env.GOOGLE_CLIENT_ID ||
         '237399104322-0bbsognkgnb8d9dshehjl8roeb6fvdkv.apps.googleusercontent.com';
+
+      // Enforce strict audience validation to prevent cross-app token reuse exploits
       if (data.aud !== expectedClientId) {
-        console.warn(`[Google OAuth Warning] Token audience ${data.aud} did not match expected client ID.`);
+        console.warn(`[Google OAuth Security Alert] Token audience "${data.aud}" does not match expected client ID "${expectedClientId}". Rejecting authentication.`);
+        return res.status(401).json({
+          success: false,
+          message: 'Invalid Google token audience.',
+        });
       }
 
       if (data.email_verified !== 'true' && data.email_verified !== true) {
@@ -677,7 +704,33 @@ export const googleLoginUser = async (req, res) => {
         picture: data.picture || null,
       };
     } else if (accessToken) {
-      // 2. Verify via Access Token
+      const expectedClientId =
+        process.env.GOOGLE_CLIENT_ID ||
+        '237399104322-0bbsognkgnb8d9dshehjl8roeb6fvdkv.apps.googleusercontent.com';
+
+      // 2. Verify Access Token audience via Google TokenInfo to prevent cross-app token reuse
+      const tokenInfoRes = await fetch(
+        `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`
+      );
+      const tokenInfo = await tokenInfoRes.json();
+
+      if (!tokenInfoRes.ok || tokenInfo.error) {
+        return res.status(401).json({
+          success: false,
+          message: tokenInfo.error_description || 'Invalid or expired Google access token.',
+        });
+      }
+
+      const tokenAud = tokenInfo.aud || tokenInfo.issued_to;
+      if (tokenAud !== expectedClientId) {
+        console.warn(`[Google OAuth Security Alert] Access token audience "${tokenAud}" does not match expected client ID "${expectedClientId}". Rejecting authentication.`);
+        return res.status(401).json({
+          success: false,
+          message: 'Invalid Google access token audience.',
+        });
+      }
+
+      // Fetch verified user profile
       const userinfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
         headers: {
           Authorization: `Bearer ${accessToken}`,
@@ -696,6 +749,13 @@ export const googleLoginUser = async (req, res) => {
         return res.status(400).json({
           success: false,
           message: 'Unable to retrieve email from Google profile.',
+        });
+      }
+
+      if (data.email_verified !== 'true' && data.email_verified !== true) {
+        return res.status(400).json({
+          success: false,
+          message: 'Google email address is not verified.',
         });
       }
 

@@ -2,6 +2,13 @@ import crypto from 'crypto';
 import db from '../../config/db.js';
 import { generateOrderNumber } from '../../utils/orderNumberGenerator.js';
 import emailService from '../../services/emailService.js';
+import {
+  OrderPricingError,
+  round2,
+  extractDeliveryPincode,
+  resolveValidatedOrderItems,
+  calculateAuthoritativeShippingFee,
+} from '../../services/orderPricingService.js';
 
 // Public Config (Returns Razorpay Key ID for client initialization)
 export const getRazorpayConfig = async (req, res) => {
@@ -33,33 +40,25 @@ export const createRazorpayOrder = async (req, res) => {
       });
     }
 
-    let finalAmount = parseFloat(req.body.amount || 0);
-    const items = req.body.items;
+    const items = req.body?.items;
+    const { subtotal, totalWeightKg } = await resolveValidatedOrderItems(db, items, {
+      lockForUpdate: false,
+      checkStock: true,
+      deductStock: false,
+    });
 
-    // Optional verification of amount from database if items provided
-    if (items && Array.isArray(items) && items.length > 0) {
-      let subtotal = 0;
-      for (const item of items) {
-        const productId = item.productId || item.product?.id || item.id;
-        const qty = parseInt(item.quantity || 1, 10);
-        if (!productId || qty <= 0) continue;
+    const deliveryPincode = extractDeliveryPincode(req.body);
+    const paymentMethod = req.body?.paymentMethod || req.body?.payment_method || 'Razorpay';
+    const shippingFee = await calculateAuthoritativeShippingFee({
+      queryable: db,
+      deliveryPincode,
+      totalWeightKg,
+      paymentMethod,
+    });
+    const tax = 0.0;
+    const finalAmount = round2(subtotal + shippingFee + tax);
 
-        const { rows } = await db.query(
-          'SELECT price FROM products WHERE id = $1 AND status = 1',
-          [productId]
-        );
-        if (rows.length > 0) {
-          subtotal += parseFloat(rows[0].price || 0) * qty;
-        }
-      }
-      if (subtotal > 0) {
-        const shippingFee = subtotal > 150 ? 0 : 15;
-        const tax = 0;
-        finalAmount = subtotal + shippingFee + tax;
-      }
-    }
-
-    if (finalAmount <= 0) {
+    if (!Number.isFinite(finalAmount) || finalAmount <= 0) {
       return res.status(400).json({
         success: false,
         message: 'Invalid order amount. Amount must be greater than zero.',
@@ -87,8 +86,11 @@ export const createRazorpayOrder = async (req, res) => {
           customerEmail: req.body.customerEmail || '',
           customerPhone: req.body.customerPhone || '',
           userId: req.user?.id ? String(req.user.id) : 'guest',
+          deliveryPincode: deliveryPincode || '',
+          shippingFee: String(shippingFee),
         },
       }),
+      signal: AbortSignal.timeout(15000),
     });
 
     const rzpOrder = await rzpResponse.json();
@@ -107,10 +109,18 @@ export const createRazorpayOrder = async (req, res) => {
       orderId: rzpOrder.id,
       amount: rzpOrder.amount, // in paise
       amountInRupees: finalAmount,
+      subtotal,
+      shippingFee,
       currency: rzpOrder.currency || 'INR',
       keyId,
     });
   } catch (err) {
+    if (err instanceof OrderPricingError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        message: err.message,
+      });
+    }
     console.error('Create Razorpay Order Error:', err);
     return res.status(500).json({
       success: false,
@@ -121,7 +131,8 @@ export const createRazorpayOrder = async (req, res) => {
 
 // Verify Razorpay Payment Signature and Finalize Order
 export const verifyRazorpayPayment = async (req, res) => {
-  const client = await db.pool.connect();
+  let client;
+  let transactionStarted = false;
 
   try {
     const {
@@ -129,33 +140,46 @@ export const verifyRazorpayPayment = async (req, res) => {
       razorpay_payment_id,
       razorpay_signature,
       orderData,
-    } = req.body;
+    } = req.body || {};
 
-    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+    if (
+      typeof razorpay_order_id !== 'string' ||
+      typeof razorpay_payment_id !== 'string' ||
+      typeof razorpay_signature !== 'string' ||
+      !razorpay_order_id.trim() ||
+      !razorpay_payment_id.trim() ||
+      !razorpay_signature.trim()
+    ) {
       return res.status(400).json({
         success: false,
         message: 'Missing Razorpay payment verification parameters.',
       });
     }
 
+    const cleanOrderId = razorpay_order_id.trim();
+    const cleanPaymentId = razorpay_payment_id.trim();
+    const cleanSignature = razorpay_signature.trim();
+
+    const keyId = process.env.RAZORPAY_KEY_ID;
     const keySecret = process.env.RAZORPAY_KEY_SECRET;
-    if (!keySecret) {
+    if (!keyId || !keySecret) {
       return res.status(500).json({
         success: false,
-        message: 'RAZORPAY_KEY_SECRET is not configured in .env',
+        message: 'Razorpay credentials (RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET) are not configured in .env',
       });
     }
 
-    // Verify HMAC SHA256 Signature
+    // Verify HMAC SHA256 Signature safely without crashing on length mismatch
     const expectedSignature = crypto
       .createHmac('sha256', keySecret)
-      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+      .update(`${cleanOrderId}|${cleanPaymentId}`)
       .digest('hex');
 
-    const isMatch = crypto.timingSafeEqual(
-      Buffer.from(expectedSignature, 'utf-8'),
-      Buffer.from(razorpay_signature, 'utf-8')
-    );
+    const expectedBuffer = Buffer.from(expectedSignature, 'utf-8');
+    const receivedBuffer = Buffer.from(cleanSignature, 'utf-8');
+    const isMatch =
+      expectedBuffer.length === receivedBuffer.length &&
+      crypto.timingSafeEqual(expectedBuffer, receivedBuffer);
 
     if (!isMatch) {
       return res.status(400).json({
@@ -164,6 +188,8 @@ export const verifyRazorpayPayment = async (req, res) => {
       });
     }
 
+    client = await db.pool.connect();
+
     // Prevent Replay Attacks: Check if this Razorpay payment ID or Order ID was already processed
     const existingPayment = await client.query(
       `SELECT p.id, p.order_id, o.order_number, o.total_amount, o.status, o.payment_status, o.created_at
@@ -171,7 +197,7 @@ export const verifyRazorpayPayment = async (req, res) => {
        LEFT JOIN orders o ON p.order_id = o.id
        WHERE p.provider_payment_id = $1 OR p.provider_order_id = $2
        LIMIT 1`,
-      [razorpay_payment_id, razorpay_order_id]
+      [cleanPaymentId, cleanOrderId]
     );
 
     if (existingPayment.rows.length > 0) {
@@ -188,14 +214,11 @@ export const verifyRazorpayPayment = async (req, res) => {
           status: existing.status,
           paymentStatus: existing.payment_status,
           paymentMethod: 'Razorpay',
-          razorpayPaymentId: razorpay_payment_id,
+          razorpayPaymentId: cleanPaymentId,
           createdAt: existing.created_at,
         },
       });
     }
-
-    // Payment is authentic! Now persist the order into database inside a transaction
-    await client.query('BEGIN');
 
     const shipping = orderData?.shipping_address || {};
     const finalFirstName = orderData?.firstName || shipping.first_name || shipping.firstName || req.user?.first_name || req.user?.firstName || 'Customer';
@@ -211,100 +234,140 @@ export const verifyRazorpayPayment = async (req, res) => {
     const notes = orderData?.notes || null;
 
     if (!items || !Array.isArray(items) || items.length === 0) {
-      await client.query('ROLLBACK');
       return res.status(400).json({
         success: false,
         message: 'Order must contain at least one item.',
       });
     }
 
-    // 1. Verify products & calculate verified totals
-    let subtotal = 0;
-    const validatedItems = [];
+    const isInvalidAddress =
+      !finalAddress ||
+      !finalCity ||
+      !finalZip ||
+      finalAddress.trim().toLowerCase() === 'primary delivery address' ||
+      finalAddress.trim().length < 5;
 
-    for (const item of items) {
-      const productId = item.productId || item.product?.id || item.id || item.product_id;
-      const qty = parseInt(item.quantity || 1, 10);
-
-      if (!productId || qty <= 0) continue;
-
-      const { rows } = await client.query(
-        'SELECT id, name, sku, price, image_url, stock FROM products WHERE id = $1 AND status = 1 FOR UPDATE',
-        [productId]
-      );
-
-      if (rows.length === 0) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          success: false,
-          message: `Product #${productId} is currently unavailable or out of stock.`,
-        });
-      }
-
-      const prod = rows[0];
-      const currentStock = parseInt(prod.stock || 0, 10);
-      if (currentStock < qty) {
-        await client.query('ROLLBACK');
-        return res.status(409).json({
-          success: false,
-          message: `Insufficient stock for product "${prod.name}". Only ${currentStock} unit(s) available.`,
-        });
-      }
-
-      const itemPrice = parseFloat(prod.price || 0);
-      const lineTotal = itemPrice * qty;
-      subtotal += lineTotal;
-
-      validatedItems.push({
-        productId: prod.id,
-        name: prod.name,
-        sku: prod.sku,
-        image: prod.image_url,
-        price: itemPrice,
-        quantity: qty,
-        lineTotal,
+    if (isInvalidAddress) {
+      return res.status(400).json({
+        success: false,
+        message: 'A complete delivery address (street address, city, and postal code) is required.',
       });
-
-      // Update stock
-      await client.query(
-        'UPDATE products SET stock = stock - $1, updated_at = NOW() WHERE id = $2',
-        [qty, prod.id]
-      );
     }
 
-    if (validatedItems.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ success: false, message: 'No valid products in cart.' });
-    }
-
-    const shippingFee = subtotal > 150 ? 0.0 : 15.0;
-    const tax = 0.0;
-    const totalAmount = subtotal + shippingFee + tax;
-
-    // Verify paid amount with Razorpay API (prevent arbitrary client-side amount tampering)
-    const keyId = process.env.RAZORPAY_KEY_ID;
-    if (keyId && keySecret) {
-      try {
-        const authHeader = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
-        const rzpPayRes = await fetch(`https://api.razorpay.com/v1/payments/${razorpay_payment_id}`, {
+    // Verify payment status, order binding, currency, and amount with Razorpay API BEFORE locking DB rows (fail closed)
+    let rzpPaymentData;
+    try {
+      const authHeader = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+      const rzpPayRes = await fetch(
+        `https://api.razorpay.com/v1/payments/${encodeURIComponent(cleanPaymentId)}`,
+        {
+          method: 'GET',
           headers: { Authorization: `Basic ${authHeader}` },
-        });
-        if (rzpPayRes.ok) {
-          const rzpPaymentData = await rzpPayRes.json();
-          const paidPaise = parseInt(rzpPaymentData.amount, 10);
-          const expectedPaise = Math.round(totalAmount * 100);
-          // Allow max ₹1 (100 paise) variance for rounding
-          if (Math.abs(paidPaise - expectedPaise) > 100) {
-            await client.query('ROLLBACK');
-            return res.status(400).json({
-              success: false,
-              message: `Payment amount mismatch: received ₹${(paidPaise / 100).toFixed(2)}, expected ₹${totalAmount.toFixed(2)}.`,
-            });
-          }
+          signal: AbortSignal.timeout(15000),
         }
-      } catch (verifyErr) {
-        console.warn('[Razorpay Verification Notice]: Upstream payment check warning:', verifyErr.message);
+      );
+
+      rzpPaymentData = await rzpPayRes.json().catch(() => null);
+
+      if (!rzpPayRes.ok || !rzpPaymentData) {
+        const status = rzpPayRes.status === 400 || rzpPayRes.status === 404 ? 400 : 502;
+        return res.status(status).json({
+          success: false,
+          message:
+            rzpPaymentData?.error?.description ||
+            'Unable to verify payment with Razorpay.',
+        });
       }
+    } catch (verifyErr) {
+      console.error('[Razorpay Verification Error]: Upstream payment check failed:', verifyErr.message);
+      return res.status(502).json({
+        success: false,
+        message: 'Unable to verify payment status with Razorpay. Please try again.',
+      });
+    }
+
+    if (
+      rzpPaymentData.id !== cleanPaymentId ||
+      rzpPaymentData.order_id !== cleanOrderId
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Payment does not belong to the supplied Razorpay order.',
+      });
+    }
+
+    if (String(rzpPaymentData.currency || '').toUpperCase() !== 'INR') {
+      return res.status(400).json({
+        success: false,
+        message: 'Payment currency mismatch.',
+      });
+    }
+
+    if (rzpPaymentData.status === 'authorized') {
+      return res.status(409).json({
+        success: false,
+        message: 'Payment is authorized but not yet captured. Please wait for payment confirmation.',
+        razorpayStatus: 'authorized',
+      });
+    }
+
+    if (rzpPaymentData.status === 'failed') {
+      return res.status(400).json({
+        success: false,
+        message: 'Razorpay confirms that this payment failed.',
+        razorpayStatus: 'failed',
+      });
+    }
+
+    if (rzpPaymentData.status !== 'captured') {
+      return res.status(409).json({
+        success: false,
+        message: 'Payment has not been captured yet.',
+        razorpayStatus: rzpPaymentData.status,
+      });
+    }
+
+    // Compute authoritative shipping fee server-side before opening DB write locks
+    const precheck = await resolveValidatedOrderItems(db, items, {
+      lockForUpdate: false,
+      checkStock: true,
+      deductStock: false,
+    });
+    const deliveryPincode = extractDeliveryPincode(orderData);
+    const shippingFee = await calculateAuthoritativeShippingFee({
+      queryable: db,
+      deliveryPincode,
+      totalWeightKg: precheck.totalWeightKg,
+      paymentMethod: 'Razorpay',
+    });
+
+    // Payment is authentic and captured! Now lock products, validate stock/totals, and persist inside a transaction
+    await client.query('BEGIN');
+    transactionStarted = true;
+
+    const { validatedItems: rawValidatedItems, subtotal } = await resolveValidatedOrderItems(
+      client,
+      items,
+      {
+        lockForUpdate: true,
+        checkStock: true,
+        deductStock: true,
+      }
+    );
+
+    const validatedItems = rawValidatedItems.map(({ unitWeightKg, ...rest }) => rest);
+    const tax = 0.0;
+    const totalAmount = round2(subtotal + shippingFee + tax);
+
+    const paidPaise = Number(rzpPaymentData.amount);
+    const expectedPaise = Math.round(totalAmount * 100);
+    if (!Number.isFinite(paidPaise) || paidPaise <= 0 || Math.abs(paidPaise - expectedPaise) > 1) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+      return res.status(400).json({
+        success: false,
+        message: `Payment amount mismatch: received ₹${(paidPaise / 100).toFixed(2)}, expected ₹${totalAmount.toFixed(2)}.`,
+      });
     }
 
     const orderNumber = await generateOrderNumber(client);
@@ -399,9 +462,9 @@ export const verifyRazorpayPayment = async (req, res) => {
       tax,
       totalAmount,
       notes ? String(notes).trim() : null,
-      razorpay_order_id,
-      razorpay_payment_id,
-      razorpay_signature,
+      cleanOrderId,
+      cleanPaymentId,
+      cleanSignature,
       requiresGstInvoice,
       customerGstin,
       billingBusinessName,
@@ -409,7 +472,7 @@ export const verifyRazorpayPayment = async (req, res) => {
       placeOfSupply,
       invoiceNumber,
       invoiceDate,
-      orderData?.idempotency_key || razorpay_order_id,
+      orderData?.idempotency_key || cleanOrderId,
     ];
 
     const orderResult = await client.query(orderInsertSql, orderValues);
@@ -524,8 +587,8 @@ export const verifyRazorpayPayment = async (req, res) => {
     const paymentResult = await client.query(paymentInsertSql, [
       createdOrder.id,
       'razorpay',
-      razorpay_order_id,
-      razorpay_payment_id,
+      cleanOrderId,
+      cleanPaymentId,
       amountInPaise,
       'INR',
       'SUCCESS',
@@ -535,6 +598,7 @@ export const verifyRazorpayPayment = async (req, res) => {
     const createdPayment = paymentResult.rows[0];
 
     await client.query('COMMIT');
+    transactionStarted = false;
 
     // Trigger Order Confirmation Email
     if (finalEmail) {
@@ -575,7 +639,7 @@ export const verifyRazorpayPayment = async (req, res) => {
         status: createdOrder.status,
         paymentStatus: createdOrder.payment_status,
         paymentMethod: 'Razorpay',
-        razorpayPaymentId: razorpay_payment_id,
+        razorpayPaymentId: cleanPaymentId,
         paymentId: createdPayment?.id,
         createdAt: createdOrder.created_at,
         itemCount: validatedItems.reduce((acc, it) => acc + it.quantity, 0),
@@ -584,14 +648,24 @@ export const verifyRazorpayPayment = async (req, res) => {
       payment: createdPayment,
     });
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (transactionStarted && client) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+    if (err instanceof OrderPricingError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        message: err.message,
+      });
+    }
     console.error('Verify Payment Error:', err);
     return res.status(500).json({
       success: false,
       message: err.message || 'Payment verification failed.',
     });
   } finally {
-    client.release();
+    if (client) {
+      client.release();
+    }
   }
 };
 
