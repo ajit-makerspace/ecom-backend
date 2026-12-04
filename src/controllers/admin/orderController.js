@@ -1,4 +1,5 @@
 import db from '../../config/db.js';
+import { CUSTOMER_DISPLAY_NAME_SQL } from '../../utils/customerName.js';
 import { getFiscalYearCode } from '../../utils/orderNumberGenerator.js';
 import { performOrderAction, actorFromUser, LifecycleError } from '../../services/orderLifecycleService.js';
 
@@ -9,7 +10,8 @@ export const getOrders = async (req, res) => {
       SELECT 
         o.id,
         o.order_number AS "orderNumber",
-        o.customer_name AS "customerName",
+        ${CUSTOMER_DISPLAY_NAME_SQL} AS "customerName",
+        o.customer_name AS "shipToName",
         o.customer_email AS "customerEmail",
         o.customer_phone AS "customerPhone",
         o.shipping_address AS "shippingAddress",
@@ -58,11 +60,12 @@ export const getOrders = async (req, res) => {
           '[]'
         ) AS items
       FROM orders o
+      LEFT JOIN users u ON u.id = o.user_id
       LEFT JOIN order_items oi ON o.id = oi.order_id
       LEFT JOIN LATERAL (
         SELECT id, provider_payment_id, status FROM payments WHERE order_id = o.id ORDER BY created_at DESC LIMIT 1
       ) p ON true
-      GROUP BY o.id, p.id, p.provider_payment_id, p.status
+      GROUP BY o.id, u.id, p.id, p.provider_payment_id, p.status
       ORDER BY o.id DESC
     `);
 
