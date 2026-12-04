@@ -21,6 +21,8 @@ ensurePaymentCheckoutsTable().catch((err) => {
 const isAdminUser = (user) =>
   Boolean(user && (user.adminId || user.user_type === 1 || user.roleName === 'SUPER_ADMIN'));
 
+const getCustomerId = (user) => user?.customerId || user?.id || null;
+
 function sendOrderEmail(email) {
   if (!email?.email) return;
   emailService.sendOrderConfirmationEmail(email).catch((emailErr) => {
@@ -74,13 +76,14 @@ export const createRazorpayOrder = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid order amount.' });
     }
 
+    const customerId = getCustomerId(req.user);
     const rzpOrder = await createRazorpayGatewayOrder({
       amountPaise: pricing.amountPaise,
       notes: {
         customerName: `${orderData.firstName} ${orderData.lastName}`.trim(),
         customerEmail: orderData.email,
         customerPhone: orderData.phone,
-        userId: req.user?.id ? String(req.user.id) : 'guest',
+        userId: customerId ? String(customerId) : 'guest',
         deliveryPincode: orderData.zip,
         shippingFee: String(pricing.shippingFee),
       },
@@ -88,7 +91,7 @@ export const createRazorpayOrder = async (req, res) => {
 
     await saveCheckout({
       razorpayOrderId: rzpOrder.id,
-      userId: req.user?.id || null,
+      userId: customerId,
       pricing,
       orderData,
     });
@@ -174,11 +177,12 @@ export const verifyRazorpayPayment = async (req, res) => {
       });
     }
 
+    const fallbackUser = req.user ? { ...req.user, id: getCustomerId(req.user) } : null;
     const result = await finalizePaidCheckout({
       payment,
       signature: cleanSignature,
       fallbackOrderData: orderData || null,
-      user: req.user,
+      user: fallbackUser,
     });
 
     if (result.isDuplicate) {
@@ -268,9 +272,10 @@ export const getOrderPayments = async (req, res) => {
     const { rows: orderRows } = await db.query('SELECT id, user_id, customer_email FROM orders WHERE id = $1', [orderId]);
     const order = orderRows[0];
     const email = req.user?.email ? String(req.user.email).toLowerCase() : null;
+    const customerId = getCustomerId(req.user);
     const isOwner =
       order &&
-      ((order.user_id && req.user?.id && String(order.user_id) === String(req.user.id)) ||
+      ((order.user_id && customerId && String(order.user_id) === String(customerId)) ||
         (!order.user_id && email && String(order.customer_email || '').toLowerCase() === email));
 
     if (!order || !(isOwner || isAdminUser(req.user))) {
@@ -307,7 +312,8 @@ export const recordPaymentFailure = async (req, res) => {
       razorpayOrderId,
     ]);
     const checkout = rows[0];
-    if (!checkout || (checkout.user_id && String(checkout.user_id) !== String(req.user?.id || ''))) {
+    const customerId = getCustomerId(req.user);
+    if (!checkout || (checkout.user_id && String(checkout.user_id) !== String(customerId || ''))) {
       return res.status(404).json({ success: false, message: 'Checkout not found.' });
     }
 
