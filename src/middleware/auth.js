@@ -3,6 +3,15 @@ import db from '../config/db.js';
 import { USER_TYPES, ROLE_PERMISSIONS } from '../config/userTypes.js';
 import { JWT_SECRET } from '../config/jwt.js';
 
+// Admin-panel tokens (super admin, 3D, staff, logistics) resolve against admin_users;
+// customer tokens (user_type 2) resolve against users.
+function isAdminPanelToken(decoded) {
+  return (
+    Boolean(USER_TYPES[decoded?.user_type]) ||
+    Object.values(USER_TYPES).includes(decoded?.role)
+  );
+}
+
 // Universal Authentication JWT Token Verification
 export async function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'];
@@ -19,7 +28,7 @@ export async function authenticateToken(req, res, next) {
     const decoded = jwt.verify(token, JWT_SECRET);
 
     // Case A: Admin User (Super Admin or 3D / Staff)
-    if (decoded.role === 'SUPER_ADMIN' || decoded.user_type === 1 || decoded.role === '3D' || decoded.user_type === 4 || decoded.role === 'STAFF' || decoded.user_type === 5) {
+    if (isAdminPanelToken(decoded)) {
       const { rows } = await db.query(
         'SELECT id, email, first_name, last_name, user_type, status FROM admin_users WHERE id = $1',
         [decoded.id]
@@ -116,7 +125,7 @@ export async function optionalAuth(req, res, next) {
     const decoded = jwt.verify(token, JWT_SECRET);
 
     // Case A: Admin User visiting storefront endpoints
-    if (decoded.role === 'SUPER_ADMIN' || decoded.user_type === 1 || decoded.role === '3D' || decoded.user_type === 4 || decoded.role === 'STAFF' || decoded.user_type === 5) {
+    if (isAdminPanelToken(decoded)) {
       const { rows: adminRows } = await db.query(
         'SELECT id, email, first_name, last_name, phone, user_type, status FROM admin_users WHERE id = $1',
         [decoded.id]

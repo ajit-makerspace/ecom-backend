@@ -1,5 +1,7 @@
 import db from '../../config/db.js';
 
+export const MAX_CART_ITEM_QUANTITY = 10;
+
 /**
  * Resolve or create active cart for logged-in user or guest visitor
  */
@@ -36,10 +38,10 @@ export const getOrCreateCart = async (req) => {
           for (const item of guestItems.rows) {
             await db.query(
               `INSERT INTO cart_items (cart_id, product_id, quantity, created_at, updated_at)
-               VALUES ($1, $2, $3, NOW(), NOW())
+               VALUES ($1, $2, LEAST($3::int, $4::int), NOW(), NOW())
                ON CONFLICT (cart_id, product_id)
-               DO UPDATE SET quantity = cart_items.quantity + EXCLUDED.quantity, updated_at = NOW()`,
-              [cart.id, item.product_id, item.quantity]
+               DO UPDATE SET quantity = LEAST(cart_items.quantity + EXCLUDED.quantity, $4::int), updated_at = NOW()`,
+              [cart.id, item.product_id, Number(item.quantity) || 1, MAX_CART_ITEM_QUANTITY]
             );
           }
 
@@ -60,6 +62,10 @@ export const getOrCreateCart = async (req) => {
           const claimedCart = await db.query(
             'UPDATE carts SET users_id = $1, updated_at = NOW() WHERE id = $2 RETURNING id, users_id, status',
             [userId, guestCartRes.rows[0].id]
+          );
+          await db.query(
+            'UPDATE cart_items SET quantity = LEAST(quantity, $1::int), updated_at = NOW() WHERE cart_id = $2 AND quantity > $1::int',
+            [MAX_CART_ITEM_QUANTITY, claimedCart.rows[0].id]
           );
           return claimedCart.rows[0];
         }
@@ -125,7 +131,7 @@ export const fetchCartWithProducts = async (cartId) => {
     JOIN products p ON ci.product_id = p.id
     LEFT JOIN categories c ON p.category_id = c.id
     WHERE ci.cart_id = $1 AND p.status = 1
-    ORDER BY COALESCE(ci.updated_at, ci.created_at, NOW()) DESC, ci.id DESC`,
+    ORDER BY COALESCE(ci.created_at, NOW()) DESC, ci.id DESC`,
     [cartId]
   );
 
@@ -216,8 +222,11 @@ export const addToCart = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Quantity must be a positive integer.' });
     }
 
-    if (parsedQty > 999) {
-      return res.status(400).json({ success: false, message: 'Quantity cannot exceed 999 per item.' });
+    if (parsedQty > MAX_CART_ITEM_QUANTITY) {
+      return res.status(400).json({
+        success: false,
+        message: `Maximum ${MAX_CART_ITEM_QUANTITY} units allowed per product.`,
+      });
     }
 
     const qty = parsedQty;
@@ -230,13 +239,26 @@ export const addToCart = async (req, res) => {
 
     const cart = await getOrCreateCart(req);
 
-    // Upsert into cart_items
+    const existingItemRes = await db.query(
+      'SELECT quantity FROM cart_items WHERE cart_id = $1 AND product_id = $2',
+      [cart.id, productId]
+    );
+    const existingQty = existingItemRes.rows.length > 0 ? existingItemRes.rows[0].quantity : 0;
+
+    if (existingQty >= MAX_CART_ITEM_QUANTITY) {
+      return res.status(400).json({
+        success: false,
+        message: `Maximum ${MAX_CART_ITEM_QUANTITY} units allowed per product.`,
+      });
+    }
+
+    // Upsert into cart_items capped at MAX_CART_ITEM_QUANTITY
     await db.query(
       `INSERT INTO cart_items (cart_id, product_id, quantity, created_at, updated_at)
-       VALUES ($1, $2, $3, NOW(), NOW())
+       VALUES ($1, $2, LEAST($3::int, $4::int), NOW(), NOW())
        ON CONFLICT (cart_id, product_id)
-       DO UPDATE SET quantity = cart_items.quantity + EXCLUDED.quantity, updated_at = NOW()`,
-      [cart.id, productId, qty]
+       DO UPDATE SET quantity = LEAST(cart_items.quantity + EXCLUDED.quantity, $4::int), updated_at = NOW()`,
+      [cart.id, productId, qty, MAX_CART_ITEM_QUANTITY]
     );
 
     // Update cart timestamp
@@ -277,8 +299,11 @@ export const updateCartItem = async (req, res) => {
       }
       if (parsedQty <= 0) {
         await db.query('DELETE FROM cart_items WHERE cart_id = $1 AND product_id = $2', [cart.id, productId]);
-      } else if (parsedQty > 999) {
-        return res.status(400).json({ success: false, message: 'Quantity cannot exceed 999 per item.' });
+      } else if (parsedQty > MAX_CART_ITEM_QUANTITY) {
+        return res.status(400).json({
+          success: false,
+          message: `Maximum ${MAX_CART_ITEM_QUANTITY} units allowed per product.`,
+        });
       } else {
         await db.query(
           'UPDATE cart_items SET quantity = $1, updated_at = NOW() WHERE cart_id = $2 AND product_id = $3',
@@ -296,11 +321,18 @@ export const updateCartItem = async (req, res) => {
       );
 
       if (existing.rows.length > 0) {
-        const nextQty = existing.rows[0].quantity + parsedDelta;
+        const currentQty = existing.rows[0].quantity;
+        if (parsedDelta > 0 && currentQty >= MAX_CART_ITEM_QUANTITY) {
+          return res.status(400).json({
+            success: false,
+            message: `Maximum ${MAX_CART_ITEM_QUANTITY} units allowed per product.`,
+          });
+        }
+
+        const rawNextQty = currentQty + parsedDelta;
+        const nextQty = parsedDelta > 0 ? Math.min(rawNextQty, MAX_CART_ITEM_QUANTITY) : rawNextQty;
         if (nextQty <= 0) {
           await db.query('DELETE FROM cart_items WHERE cart_id = $1 AND product_id = $2', [cart.id, productId]);
-        } else if (nextQty > 999) {
-          return res.status(400).json({ success: false, message: 'Quantity cannot exceed 999 per item.' });
         } else {
           await db.query(
             'UPDATE cart_items SET quantity = $1, updated_at = NOW() WHERE cart_id = $2 AND product_id = $3',

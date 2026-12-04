@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import db from '../../config/db.js';
-import { USER_TYPES, ROLE_PERMISSIONS } from '../../config/userTypes.js';
+import { USER_TYPES, ROLE_PERMISSIONS, ADMIN_USER_TYPE_CODES } from '../../config/userTypes.js';
 import { JWT_SECRET } from '../../config/jwt.js';
 import { sendAdminCredentialsEmail } from '../../services/emailService.js';
 import tokenService from '../../services/tokenService.js';
@@ -259,6 +259,9 @@ export const createAdminUser = async (req, res) => {
     const salt = await bcrypt.genSalt(10);
     const passwordHash = await bcrypt.hash(plainPassword, salt);
     const typeInt = parseInt(userType || 1, 10);
+    if (!ADMIN_USER_TYPE_CODES.includes(typeInt)) {
+      return res.status(400).json({ success: false, message: 'Invalid user type.' });
+    }
 
     const { rows } = await db.query(
       `INSERT INTO admin_users (email, password_hash, first_name, last_name, phone, user_type, status)
@@ -341,6 +344,9 @@ export const updateAdminUserStatus = async (req, res) => {
     }
 
     const u = rows[0];
+    if (statusInt === 0) {
+      await tokenService.revokeAllUserTokens(1, id);
+    }
     return res.json({
       success: true,
       message: `Admin status updated to ${statusInt === 1 ? 'Active' : 'Inactive'}.`,
@@ -410,6 +416,9 @@ export const updateAdminUser = async (req, res) => {
       values.push(String(email).toLowerCase().trim());
     }
     if (userType !== undefined) {
+      if (!ADMIN_USER_TYPE_CODES.includes(parseInt(userType, 10))) {
+        return res.status(400).json({ success: false, message: 'Invalid user type.' });
+      }
       updateFields.push(`user_type = $${idx++}`);
       values.push(parseInt(userType, 10));
     }
@@ -446,6 +455,14 @@ export const updateAdminUser = async (req, res) => {
     const { rows } = await db.query(query, values);
     const u = rows[0];
     const roleName = USER_TYPES[u.userType] || 'ADMIN';
+
+    if (
+      u.status === 0 ||
+      (password !== undefined && password !== null && String(password).trim().length > 0) ||
+      (userType !== undefined && parseInt(userType, 10) !== Number(existingUser.userType))
+    ) {
+      await tokenService.revokeAllUserTokens(1, id);
+    }
 
     return res.json({
       success: true,

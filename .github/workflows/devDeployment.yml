@@ -176,7 +176,12 @@ jobs:
             fi
 
             echo "Starting backend ($APP_NAME on port $APP_PORT)..."
-            PORT="$APP_PORT" pm2 start src/server.js \
+            if [ "$ENV_NAME" = "production" ]; then
+              TARGET_NODE_ENV="production"
+            else
+              TARGET_NODE_ENV="testing"
+            fi
+            NODE_ENV="$TARGET_NODE_ENV" PORT="$APP_PORT" pm2 start src/server.js \
               --name "$APP_NAME" \
               --update-env
 

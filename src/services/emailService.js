@@ -36,7 +36,7 @@ const transporter = nodemailer.createTransport({
 });
 
 const SENDER_EMAIL = process.env.SMTP_FROM || 'makerspaceshop.com';
-const SENDER_NAME = process.env.SMTP_FROM_NAME || 'Makerspace Masters Shop';
+const SENDER_NAME = process.env.SMTP_FROM_NAME || 'Makerspace Shop';
 
 /**
  * Generate standard HTML template layout
@@ -178,9 +178,8 @@ function getEmailLayout({ title, previewText, bodyContent }) {
         ${bodyContent}
       </div>
       <div class="footer">
-        <p style="margin: 0 0 6px 0;">This email was sent by <strong>Makerspace Masters Shop</strong>.</p>
         <p style="margin: 0 0 6px 0;">For inquiries or security assistance, contact <a href="mailto:${SENDER_EMAIL}">${SENDER_EMAIL}</a>.</p>
-        <p style="margin: 0; color: #cbd5e1;">© ${new Date().getFullYear()} Makerspace Masters Shop. All rights reserved.</p>
+        <p style="margin: 0; color: #cbd5e1;">© ${new Date().getFullYear()} Makerspace Shop. All rights reserved.</p>
       </div>
     </div>
   </div>
@@ -383,7 +382,7 @@ export async function sendOrderConfirmationEmail({
   shippingCountry = 'India',
   createdAt = new Date(),
 }) {
-  const subject = `Order Confirmed #${orderNumber} - Makerspace Masters Shop`;
+  const subject = `Order Confirmed #${orderNumber} - Makerspace Shop`;
   const formatINR = (val) =>
     `₹${parseFloat(val || 0).toLocaleString('en-IN', {
       minimumFractionDigits: 2,
@@ -531,7 +530,7 @@ export async function sendOrderConfirmationEmail({
 
     <p style="font-size: 12px; color: #64748b; margin-top: 24px; margin-bottom: 0; line-height: 1.6;">
       Need any help with your shipment? Reach out to us at <a href="mailto:${SENDER_EMAIL}" style="color: #0071e3; text-decoration: underline;">${SENDER_EMAIL}</a>.<br>
-      Thank you for shopping with <strong>Makerspace Masters Shop</strong>!
+      Thank you for shopping with <strong>Makerspace Shop</strong>!
     </p>
   `;
 
@@ -980,6 +979,7 @@ export async function sendOrderStatusUpdateEmail(params) {
   const {
     email,
     customerName = 'Maker',
+    shippingName,
     orderNumber,
     newStatus = 'Processing',
     oldStatus,
@@ -1089,7 +1089,8 @@ export async function sendOrderStatusUpdateEmail(params) {
     },
   };
 
-  const config = STATUS_MAP[statusKey] || {
+  // 'In Transit' is the lifecycle name for what customers know as "shipped".
+  const config = STATUS_MAP[statusKey === 'in transit' ? 'shipped' : statusKey] || {
     subject: `Order Status: ${displayOrderNumber} - ${newStatus}`,
     title: `Order Status: ${newStatus}`,
     headline: `Status Updated to ${newStatus}`,
@@ -1207,7 +1208,7 @@ export async function sendOrderStatusUpdateEmail(params) {
           Destination Address
         </h3>
         <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 16px; font-size: 12px; color: #334155; line-height: 1.5;">
-          <strong>${customerName}</strong><br>
+          <strong>${shippingName || customerName}</strong><br>
           ${formattedAddress}
         </div>
       </div>

@@ -1,6 +1,18 @@
 import db from '../../config/db.js';
 import { generateOrderNumber, getFiscalYearCode } from '../../utils/orderNumberGenerator.js';
 import emailService from '../../services/emailService.js';
+import {
+  OrderPricingError,
+  round2,
+  extractDeliveryPincode,
+  resolveValidatedOrderItems,
+  calculateAuthoritativeShippingFee,
+} from '../../services/orderPricingService.js';
+import { withSavepoint, PAYMENT_UPSERT_CONFLICT } from '../../services/razorpayCheckoutService.js';
+import { upsertUserGst } from '../../services/userGstService.js';
+import { recordOrderPlaced, ORDER_STATUS } from '../../services/orderLifecycleService.js';
+import { normalizeIndianPhone, isValidIndianPhone, isValidPincode, gstinError, isValidBusinessName } from '../../utils/validators.js';
+import { ensureLogisticsSchema } from '../../services/logisticsSchema.js';
 
 // Auto-migrate Razorpay & Delivery Date columns on orders table, and legacy order numbers
 async function ensureOrderColumns() {
@@ -49,9 +61,11 @@ ensureOrderColumns();
 
 // Customer Place Order Controller (Transactional SQL)
 export const placeOrder = async (req, res) => {
-  const client = await db.pool.connect();
+  let client;
+  let transactionStarted = false;
 
   try {
+    client = await db.pool.connect();
     const idempotencyKey =
       req.headers['x-idempotency-key'] ||
       req.body.idempotency_key ||
@@ -109,7 +123,7 @@ export const placeOrder = async (req, res) => {
     const finalFirstName = req.body.firstName || shipping.first_name || shipping.firstName || req.user?.first_name || req.user?.firstName || 'Customer';
     const finalLastName = req.body.lastName || shipping.last_name || shipping.lastName || req.user?.last_name || req.user?.lastName || '';
     const finalEmail = req.body.email || shipping.email || req.user?.email;
-    const finalPhone = req.body.phone || shipping.phone || req.user?.phone || '';
+    const finalPhone = normalizeIndianPhone(req.body.phone || shipping.phone || req.user?.phone || '');
     const finalAddress = req.body.address || shipping.address_line_1 || shipping.address || '';
     const finalCity = req.body.city || shipping.city || '';
     const finalState = req.body.state || shipping.state || '';
@@ -137,73 +151,55 @@ export const placeOrder = async (req, res) => {
       });
     }
 
+    if (!isValidIndianPhone(finalPhone)) {
+      return res.status(400).json({ success: false, message: 'A valid 10-digit mobile number is required for delivery.' });
+    }
+    if (!isValidPincode(String(finalZip).trim())) {
+      return res.status(400).json({ success: false, message: 'A valid 6-digit delivery PIN code is required.' });
+    }
+    if (req.body.requires_gst_invoice || req.body.requiresGstInvoice) {
+      const gErr = gstinError(req.body.customer_gstin);
+      if (gErr) return res.status(400).json({ success: false, message: gErr });
+      if (!isValidBusinessName(req.body.billing_business_name)) {
+        return res.status(400).json({ success: false, message: 'Enter the legal business name registered for this GSTIN.' });
+      }
+    }
+
+    // Ensure logistics lifecycle tables/columns exist before starting the transaction
+    // (avoid running DDL inside the order transaction where it could deadlock).
+    await ensureLogisticsSchema();
+
+    // Compute authoritative shipping fee server-side before opening DB write locks
+    const precheck = await resolveValidatedOrderItems(db, items, {
+      lockForUpdate: false,
+      checkStock: true,
+      deductStock: false,
+    });
+    const deliveryPincode = extractDeliveryPincode({ ...req.body, zip: finalZip });
+    const shippingFee = await calculateAuthoritativeShippingFee({
+      queryable: db,
+      deliveryPincode,
+      totalWeightKg: precheck.totalWeightKg,
+      paymentMethod: finalPaymentMethod,
+    });
+
     await client.query('BEGIN');
+    transactionStarted = true;
 
-    // 1. Verify products & calculate verified totals from database
-    let subtotal = 0;
-    const validatedItems = [];
-
-    for (const item of items) {
-      const productId = item.productId || item.product?.id || item.id || item.product_id;
-      const qty = parseInt(item.quantity || 1, 10);
-
-      if (!productId || qty <= 0) continue;
-
-      const { rows } = await client.query(
-        'SELECT id, name, sku, price, image_url, stock FROM products WHERE id = $1 AND status = 1 FOR UPDATE',
-        [productId]
-      );
-
-      if (rows.length === 0) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          success: false,
-          message: `Product #${productId} is currently unavailable or out of stock.`,
-        });
+    // 1. Lock products, validate stock, and calculate verified totals from database
+    const { validatedItems: rawValidatedItems, subtotal } = await resolveValidatedOrderItems(
+      client,
+      items,
+      {
+        lockForUpdate: true,
+        checkStock: true,
+        deductStock: true,
       }
+    );
 
-      const prod = rows[0];
-      const currentStock = parseInt(prod.stock || 0, 10);
-      if (currentStock < qty) {
-        await client.query('ROLLBACK');
-        return res.status(409).json({
-          success: false,
-          message: `Insufficient stock for product "${prod.name}". Only ${currentStock} unit(s) available.`,
-        });
-      }
-
-      const itemPrice = parseFloat(prod.price || 0);
-      const lineTotal = itemPrice * qty;
-      subtotal += lineTotal;
-
-      validatedItems.push({
-        productId: prod.id,
-        name: prod.name,
-        sku: prod.sku,
-        image: prod.image_url,
-        price: itemPrice,
-        quantity: qty,
-        lineTotal,
-      });
-
-      // Update product stock safely
-      await client.query(
-        'UPDATE products SET stock = stock - $1, updated_at = NOW() WHERE id = $2',
-        [qty, prod.id]
-      );
-    }
-
-    if (validatedItems.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ success: false, message: 'No valid products in cart.' });
-    }
-
-    // Dynamic Shipping (Free Delivery threshold commented for now as requested)
-    const incomingShippingFee = parseFloat(req.body.shipping_fee ?? req.body.shippingFee ?? 50.0);
-    // const shippingFee = subtotal >= 1500 ? 0.00 : (isNaN(incomingShippingFee) ? 50.00 : Math.max(0, incomingShippingFee));
-    const shippingFee = isNaN(incomingShippingFee) ? 50.00 : Math.max(0, incomingShippingFee);
+    const validatedItems = rawValidatedItems.map(({ unitWeightKg, ...rest }) => rest);
     const tax = 0.00;
-    const totalAmount = subtotal + shippingFee + tax;
+    const totalAmount = round2(subtotal + shippingFee + tax);
 
     // Generate unique order number e.g. MSM26271001
     const orderNumber = await generateOrderNumber(client);
@@ -211,7 +207,7 @@ export const placeOrder = async (req, res) => {
     const customerName = `${finalFirstName.trim()} ${(finalLastName || '').trim()}`.trim();
     const customerEmail = String(finalEmail).trim().toLowerCase();
     const customerPhone = finalPhone ? String(finalPhone).trim() : null;
-    let userId = req.user?.id || null;
+    let userId = req.user?.customerId || req.user?.id || null;
     if (!userId && customerEmail) {
       try {
         const userLookup = await client.query('SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [customerEmail]);
@@ -223,14 +219,12 @@ export const placeOrder = async (req, res) => {
       }
     }
     if (userId && customerPhone) {
-      try {
-        await client.query(
+      await withSavepoint(client, 'sp_user_phone', () =>
+        client.query(
           `UPDATE users SET phone = $1, updated_at = NOW() WHERE id = $2 AND (phone IS NULL OR phone = '')`,
           [customerPhone, userId]
-        );
-      } catch (e) {
-        console.error('Error updating user phone in placeOrder:', e);
-      }
+        )
+      );
     }
 
     // 2. Insert into orders table
@@ -276,7 +270,9 @@ export const placeOrder = async (req, res) => {
     `;
 
     // Enforce server-side authoritative status (never trust client-supplied status or payment status)
-    const finalStatus = 'Pending';
+    // Every new order enters the lifecycle at Processing; logistics can only approve
+    // it for packing once payment_status is Paid.
+    const finalStatus = ORDER_STATUS.PROCESSING;
     const finalPaymentStatus = 'Pending';
     const rzpOrderId = null;
     const rzpPaymentId = null;
@@ -328,47 +324,27 @@ export const placeOrder = async (req, res) => {
     const orderResult = await client.query(orderInsertSql, orderValues);
     const createdOrder = orderResult.rows[0];
 
-    // If customer provided GST profile and is logged in, upsert into user_gst_numbers
+    // If customer provided GST profile and is logged in, save it to their GST numbers
     if (userId && customerGstin && billingBusinessName) {
-      try {
-        const countRes = await client.query(
-          `SELECT COUNT(*) FROM user_gst_numbers WHERE user_id = $1 AND status = 1`,
-          [userId]
-        );
-        const shouldBeDefault = parseInt(countRes.rows[0].count, 10) === 0;
-
-        await client.query(
-          `INSERT INTO user_gst_numbers (
-            user_id,
-            gstin,
-            legal_business_name,
-            trade_name,
-            billing_address_id,
-            is_default,
-            status,
-            created_at,
-            updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, 1, NOW(), NOW())
-          ON CONFLICT (user_id, gstin)
-          DO UPDATE SET
-            legal_business_name = EXCLUDED.legal_business_name,
-            trade_name = COALESCE(EXCLUDED.trade_name, user_gst_numbers.trade_name),
-            billing_address_id = COALESCE(EXCLUDED.billing_address_id, user_gst_numbers.billing_address_id),
-            status = 1,
-            updated_at = NOW()`,
-          [
-            userId,
-            customerGstin,
-            billingBusinessName,
-            tradeName,
-            req.body.billing_address_id || null,
-            shouldBeDefault,
-          ]
-        );
-      } catch (gstErr) {
-        console.warn('Could not upsert user_gst_numbers:', gstErr.message);
-      }
+      await withSavepoint(client, 'sp_gst_upsert', () =>
+        upsertUserGst(client, userId, {
+          gstin: customerGstin,
+          legal_business_name: billingBusinessName,
+          trade_name: tradeName,
+          billing_address_id: req.body.billing_address_id || null,
+        })
+      );
     }
+
+    await withSavepoint(client, 'sp_order_history', () =>
+      recordOrderPlaced(client, {
+        orderId: createdOrder.id,
+        status: finalStatus,
+        paymentStatus: finalPaymentStatus,
+        source: 'checkout',
+        note: `Payment method: ${String(finalPaymentMethod).trim()}`,
+      })
+    );
 
     // 3. Insert order items
     for (const item of validatedItems) {
@@ -399,7 +375,7 @@ export const placeOrder = async (req, res) => {
 
     // Insert payment record into payments table if online payment or provider IDs exist
     if (rzpOrderId || rzpPaymentId || finalPaymentMethod === 'Razorpay') {
-      try {
+      await withSavepoint(client, 'sp_pending_payment', async () => {
         const paymentStatus = finalPaymentStatus === 'Paid' ? 'SUCCESS' : 'PENDING';
         const amountInPaise = Math.round(totalAmount * 100);
         await client.query(
@@ -416,7 +392,7 @@ export const placeOrder = async (req, res) => {
             created_at,
             updated_at
           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW())
-          ON CONFLICT (order_id, provider, provider_order_id)
+          ${PAYMENT_UPSERT_CONFLICT}
           DO UPDATE SET
             provider_payment_id = COALESCE(EXCLUDED.provider_payment_id, payments.provider_payment_id),
             status = EXCLUDED.status,
@@ -433,12 +409,11 @@ export const placeOrder = async (req, res) => {
             null,
           ]
         );
-      } catch (payErr) {
-        console.error('Error logging payment to payments table:', payErr.message);
-      }
+      });
     }
 
     await client.query('COMMIT');
+    transactionStarted = false;
 
     // Trigger Order Confirmation Email
     if (customerEmail) {
@@ -483,10 +458,17 @@ export const placeOrder = async (req, res) => {
       },
     });
   } catch (err) {
-    if (client) {
+    if (transactionStarted && client) {
       try {
         await client.query('ROLLBACK');
       } catch (rbErr) {}
+    }
+
+    if (err instanceof OrderPricingError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        message: err.message,
+      });
     }
 
     // Handle race condition: two identical clicks arrived simultaneously and hit the unique constraint
@@ -525,13 +507,15 @@ export const placeOrder = async (req, res) => {
     console.error('Place Order Transaction Error:', err);
     return res.status(500).json({ success: false, message: err.message || 'Failed to place order.' });
   } finally {
-    client.release();
+    if (client) {
+      client.release();
+    }
   }
 };
 
 export const getUserOrders = async (req, res) => {
   try {
-    const userId = req.user?.id;
+    const userId = req.user?.customerId || req.user?.id || null;
     const userEmail = req.user?.email ? String(req.user.email).trim().toLowerCase() : null;
 
     if (!userId && !userEmail) {
@@ -541,6 +525,8 @@ export const getUserOrders = async (req, res) => {
         orders: [],
       });
     }
+
+    await ensureLogisticsSchema();
 
     let queryText = `
       SELECT 
@@ -576,6 +562,11 @@ export const getUserOrders = async (req, res) => {
         o.shiprocket_courier_name AS "shiprocketCourierName",
         o.shipping_label_url AS "shippingLabelUrl",
         o.tracking_status AS "trackingStatus",
+        o.tracking_url AS "trackingUrl",
+        o.packed_at AS "packedAt",
+        o.in_transit_at AS "inTransitAt",
+        o.delivered_at AS "deliveredAt",
+        o.cancelled_at AS "cancelledAt",
         p.id AS "paymentId",
         p.provider_payment_id AS "paymentProviderPaymentId",
         p.status AS "paymentRecordStatus",
@@ -633,7 +624,13 @@ export const getUserOrders = async (req, res) => {
     });
   } catch (err) {
     console.error('Get User Orders Error:', err);
-    return res.status(500).json({ success: false, message: 'Failed to fetch customer orders.' });
+    const env = String(process.env.NODE_ENV || '').toLowerCase();
+    const isProd = env === 'production' || env === 'prod';
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch customer orders.',
+      ...(isProd ? {} : { detail: err?.message }),
+    });
   }
 };
 
@@ -641,12 +638,14 @@ export const getUserOrders = async (req, res) => {
 export const getUserOrderById = async (req, res) => {
   try {
     const { id } = req.params;
-    const userId = req.user?.id || null;
+    const userId = req.user?.customerId || req.user?.id || null;
     const userEmail = req.user?.email ? String(req.user.email).trim().toLowerCase() : null;
 
     if (!userId && !userEmail) {
       return res.status(401).json({ success: false, message: 'Authentication required to view order details.' });
     }
+
+    await ensureLogisticsSchema();
 
     let filterClause = '';
     const params = [String(id)];
@@ -696,6 +695,11 @@ export const getUserOrderById = async (req, res) => {
         o.shiprocket_courier_name AS "shiprocketCourierName",
         o.shipping_label_url AS "shippingLabelUrl",
         o.tracking_status AS "trackingStatus",
+        o.tracking_url AS "trackingUrl",
+        o.packed_at AS "packedAt",
+        o.in_transit_at AS "inTransitAt",
+        o.delivered_at AS "deliveredAt",
+        o.cancelled_at AS "cancelledAt",
         p.id AS "paymentId",
         p.provider_payment_id AS "paymentProviderPaymentId",
         p.status AS "paymentRecordStatus",
@@ -742,6 +746,12 @@ export const getUserOrderById = async (req, res) => {
     });
   } catch (err) {
     console.error('Get Order Detail Error:', err);
-    return res.status(500).json({ success: false, message: 'Failed to fetch order details.' });
+    const env = String(process.env.NODE_ENV || '').toLowerCase();
+    const isProd = env === 'production' || env === 'prod';
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch order details.',
+      ...(isProd ? {} : { detail: err?.message }),
+    });
   }
 };
