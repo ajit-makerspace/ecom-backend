@@ -27,7 +27,13 @@ function sendError(res, err, fallback) {
     return res.status(err.statusCode).json({ success: false, code: err.code, message: err.message });
   }
   console.error(fallback, err);
-  return res.status(500).json({ success: false, message: fallback });
+  const env = String(process.env.NODE_ENV || '').toLowerCase();
+  const isProd = env === 'production' || env === 'prod';
+  return res.status(500).json({
+    success: false,
+    message: fallback,
+    ...(isProd ? {} : { detail: err?.message }),
+  });
 }
 
 function requireActor(req, res) {

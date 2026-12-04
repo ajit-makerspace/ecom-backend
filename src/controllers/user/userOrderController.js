@@ -636,7 +636,13 @@ export const getUserOrders = async (req, res) => {
     });
   } catch (err) {
     console.error('Get User Orders Error:', err);
-    return res.status(500).json({ success: false, message: 'Failed to fetch customer orders.' });
+    const env = String(process.env.NODE_ENV || '').toLowerCase();
+    const isProd = env === 'production' || env === 'prod';
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch customer orders.',
+      ...(isProd ? {} : { detail: err?.message }),
+    });
   }
 };
 
@@ -752,6 +758,12 @@ export const getUserOrderById = async (req, res) => {
     });
   } catch (err) {
     console.error('Get Order Detail Error:', err);
-    return res.status(500).json({ success: false, message: 'Failed to fetch order details.' });
+    const env = String(process.env.NODE_ENV || '').toLowerCase();
+    const isProd = env === 'production' || env === 'prod';
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch order details.',
+      ...(isProd ? {} : { detail: err?.message }),
+    });
   }
 };
