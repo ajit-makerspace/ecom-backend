@@ -1,6 +1,7 @@
 import db from '../config/db.js';
 import emailService from './emailService.js';
 import { ensureLogisticsSchema } from './logisticsSchema.js';
+import { currentCustomerName } from '../utils/customerName.js';
 
 /**
  * Order lifecycle
@@ -438,12 +439,14 @@ export function availableActions(order, actor, { hasLiveShipment = false, hasAwb
   return out;
 }
 
-function sendStatusEmail(order, newStatus, oldStatus) {
+async function sendStatusEmail(order, newStatus, oldStatus) {
   if (!order?.customer_email) return;
+  const customerName = await currentCustomerName(db, order);
   emailService
     .sendOrderStatusUpdateEmail({
       email: order.customer_email,
-      customerName: order.customer_name,
+      customerName,
+      shippingName: order.customer_name,
       orderId: order.id,
       orderNumber: order.order_number,
       orderDate: order.created_at,
@@ -505,7 +508,7 @@ export async function performOrderAction({ orderId, action, actor, input = {} })
     await client.query('COMMIT');
     inTx = false;
 
-    if (result.notifyCustomer) sendStatusEmail(rows[0], rows[0].status, before);
+    if (result.notifyCustomer) sendStatusEmail(rows[0], rows[0].status, before).catch(() => {});
     return { order: rows[0], event: result.event || action };
   } catch (err) {
     if (inTx) await client.query('ROLLBACK').catch(() => {});
@@ -574,7 +577,7 @@ export async function applyCarrierTransition(client, order, { target, eventTime,
 
 export function notifyCarrierTransition(order, change) {
   if (change && [ORDER_STATUS.IN_TRANSIT, ORDER_STATUS.DELIVERED].includes(change.to)) {
-    sendStatusEmail(order, change.to, change.from);
+    sendStatusEmail(order, change.to, change.from).catch(() => {});
   }
 }
 

@@ -17,6 +17,7 @@ import {
 import shipmentService from '../../services/shipmentService.js';
 import { syncOrderTracking, processTrackingWebhook } from '../../services/trackingService.js';
 import { revokeAllUserTokens } from '../../services/tokenService.js';
+import { CUSTOMER_DISPLAY_NAME_SQL } from '../../utils/customerName.js';
 
 ensureLogisticsSchema().catch((err) => console.error('[Logistics] Schema migration failed:', err.message));
 
@@ -75,6 +76,7 @@ function buildFilters(req, actor) {
     params.push(`%${String(q).trim().toLowerCase()}%`);
     const i = params.length;
     where += ` AND (LOWER(o.order_number) LIKE $${i} OR LOWER(o.customer_name) LIKE $${i} OR CAST(o.id AS TEXT) LIKE $${i}
+               OR LOWER(CONCAT_WS(' ', u.first_name, u.last_name)) LIKE $${i}
                OR LOWER(COALESCE(o.shiprocket_awb_code,'')) LIKE $${i})`;
   }
   if (status && status !== 'All') {
@@ -104,7 +106,8 @@ function buildFilters(req, actor) {
 }
 
 const ORDER_LIST_COLUMNS = `
-  o.id, o.order_number AS "orderNumber", o.customer_name AS "customerName", o.customer_email AS "customerEmail",
+  o.id, o.order_number AS "orderNumber", ${CUSTOMER_DISPLAY_NAME_SQL} AS "customerName",
+  o.customer_name AS "shipToName", o.customer_email AS "customerEmail",
   o.customer_phone AS "customerPhone", o.created_at AS "createdAt", o.status, o.packing_stage AS "packingStage",
   o.payment_status AS "paymentStatus", o.payment_method AS "paymentMethod", o.total_amount AS "totalAmount",
   o.shipping_city AS "shippingCity", o.shipping_state AS "shippingState",
@@ -125,11 +128,12 @@ export const listOrders = async (req, res) => {
     const pageSize = Math.min(Math.max(parseInt(req.query.pageSize, 10) || 25, 1), 100);
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
 
-    const countRes = await db.query(`SELECT COUNT(*)::int AS n FROM orders o ${where}`, params);
+    const countRes = await db.query(`SELECT COUNT(*)::int AS n FROM orders o LEFT JOIN users u ON u.id = o.user_id ${where}`, params);
     const listParams = [...params, pageSize, (page - 1) * pageSize];
     const { rows } = await db.query(
       `SELECT ${ORDER_LIST_COLUMNS}
        FROM orders o LEFT JOIN admin_users a ON a.id = o.assigned_logistics_id
+       LEFT JOIN users u ON u.id = o.user_id
        ${where}
        ORDER BY o.created_at DESC, o.id DESC
        LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
@@ -168,7 +172,7 @@ export const getSummary = async (req, res) => {
          COUNT(*) FILTER (WHERE o.status = 'Pending')::int AS pending,
          COUNT(*) FILTER (WHERE o.status = 'Cancelled')::int AS cancelled,
          ${bucketSelects}
-       FROM orders o ${where}`,
+       FROM orders o LEFT JOIN users u ON u.id = o.user_id ${where}`,
       params
     );
     return res.json({ success: true, summary: rows[0] });
@@ -189,8 +193,10 @@ export const getOrderDetail = async (req, res) => {
     const params = [id];
     const scope = scopeClause(actor, params);
     const { rows } = await db.query(
-      `SELECT o.*, NULLIF(TRIM(CONCAT(a.first_name, ' ', a.last_name)), '') AS assigned_staff_name, a.email AS assigned_staff_email
+      `SELECT o.*, NULLIF(TRIM(CONCAT(a.first_name, ' ', a.last_name)), '') AS assigned_staff_name, a.email AS assigned_staff_email,
+              ${CUSTOMER_DISPLAY_NAME_SQL} AS customer_display_name
        FROM orders o LEFT JOIN admin_users a ON a.id = o.assigned_logistics_id
+       LEFT JOIN users u ON u.id = o.user_id
        WHERE o.id = $1${scope}`,
       params
     );
@@ -258,7 +264,8 @@ export const getOrderDetail = async (req, res) => {
         packingStage: o.packing_stage,
         createdAt: o.created_at,
         customer: {
-          name: o.customer_name,
+          name: o.customer_display_name || o.customer_name,
+          shipToName: o.customer_name,
           email: o.customer_email,
           phone: o.customer_phone,
         },

@@ -979,6 +979,7 @@ export async function sendOrderStatusUpdateEmail(params) {
   const {
     email,
     customerName = 'Maker',
+    shippingName,
     orderNumber,
     newStatus = 'Processing',
     oldStatus,
@@ -1207,7 +1208,7 @@ export async function sendOrderStatusUpdateEmail(params) {
           Destination Address
         </h3>
         <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 16px; font-size: 12px; color: #334155; line-height: 1.5;">
-          <strong>${customerName}</strong><br>
+          <strong>${shippingName || customerName}</strong><br>
           ${formattedAddress}
         </div>
       </div>
