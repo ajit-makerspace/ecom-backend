@@ -44,6 +44,7 @@ import logisticsRoutes from './routes/admin/logisticsRoutes.js';
 import { trackingWebhook } from './controllers/admin/logisticsController.js';
 import { startTrackingSyncCron, stopTrackingSyncCron } from './services/trackingService.js';
 import { ensureLogisticsSchema } from './services/logisticsSchema.js';
+import { ensureProfileSchema } from './services/profileSchema.js';
 import userBlogsRoute from './routes/user/userBlogsRoute.js';
 import userPrintRequestRoutes from './routes/user/userPrintRequestRoutes.js';
 import tokenService from './services/tokenService.js';
@@ -591,6 +592,9 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
 
   // Start background FTP sync cron
   startFtpSyncCron();
+
+  // Profile schema (GST numbers) migration
+  ensureProfileSchema().catch((err) => console.error('[Profile] Schema migration failed:', err.message));
 
   // Logistics schema + periodic Shiprocket tracking sync
   ensureLogisticsSchema()

@@ -10,6 +10,7 @@ import {
 } from '../../services/orderPricingService.js';
 import { withSavepoint, PAYMENT_UPSERT_CONFLICT } from '../../services/razorpayCheckoutService.js';
 import { recordOrderPlaced, ORDER_STATUS } from '../../services/orderLifecycleService.js';
+import { normalizeIndianPhone, isValidIndianPhone, isValidPincode, gstinError, isValidBusinessName } from '../../utils/validators.js';
 import { ensureLogisticsSchema } from '../../services/logisticsSchema.js';
 
 // Auto-migrate Razorpay & Delivery Date columns on orders table, and legacy order numbers
@@ -121,7 +122,7 @@ export const placeOrder = async (req, res) => {
     const finalFirstName = req.body.firstName || shipping.first_name || shipping.firstName || req.user?.first_name || req.user?.firstName || 'Customer';
     const finalLastName = req.body.lastName || shipping.last_name || shipping.lastName || req.user?.last_name || req.user?.lastName || '';
     const finalEmail = req.body.email || shipping.email || req.user?.email;
-    const finalPhone = req.body.phone || shipping.phone || req.user?.phone || '';
+    const finalPhone = normalizeIndianPhone(req.body.phone || shipping.phone || req.user?.phone || '');
     const finalAddress = req.body.address || shipping.address_line_1 || shipping.address || '';
     const finalCity = req.body.city || shipping.city || '';
     const finalState = req.body.state || shipping.state || '';
@@ -147,6 +148,20 @@ export const placeOrder = async (req, res) => {
         success: false,
         message: 'A complete delivery address (street address, city, and postal code) is required.',
       });
+    }
+
+    if (!isValidIndianPhone(finalPhone)) {
+      return res.status(400).json({ success: false, message: 'A valid 10-digit mobile number is required for delivery.' });
+    }
+    if (!isValidPincode(String(finalZip).trim())) {
+      return res.status(400).json({ success: false, message: 'A valid 6-digit delivery PIN code is required.' });
+    }
+    if (req.body.requires_gst_invoice || req.body.requiresGstInvoice) {
+      const gErr = gstinError(req.body.customer_gstin);
+      if (gErr) return res.status(400).json({ success: false, message: gErr });
+      if (!isValidBusinessName(req.body.billing_business_name)) {
+        return res.status(400).json({ success: false, message: 'Enter the legal business name registered for this GSTIN.' });
+      }
     }
 
     // Ensure logistics lifecycle tables/columns exist before starting the transaction
