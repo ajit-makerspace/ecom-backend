@@ -10,6 +10,7 @@ import {
 } from '../../services/orderPricingService.js';
 import { withSavepoint, PAYMENT_UPSERT_CONFLICT } from '../../services/razorpayCheckoutService.js';
 import { recordOrderPlaced, ORDER_STATUS } from '../../services/orderLifecycleService.js';
+import { ensureLogisticsSchema } from '../../services/logisticsSchema.js';
 
 // Auto-migrate Razorpay & Delivery Date columns on orders table, and legacy order numbers
 async function ensureOrderColumns() {
@@ -148,6 +149,10 @@ export const placeOrder = async (req, res) => {
       });
     }
 
+    // Ensure logistics lifecycle tables/columns exist before starting the transaction
+    // (avoid running DDL inside the order transaction where it could deadlock).
+    await ensureLogisticsSchema();
+
     // Compute authoritative shipping fee server-side before opening DB write locks
     const precheck = await resolveValidatedOrderItems(db, items, {
       lockForUpdate: false,
@@ -186,7 +191,7 @@ export const placeOrder = async (req, res) => {
     const customerName = `${finalFirstName.trim()} ${(finalLastName || '').trim()}`.trim();
     const customerEmail = String(finalEmail).trim().toLowerCase();
     const customerPhone = finalPhone ? String(finalPhone).trim() : null;
-    let userId = req.user?.id || null;
+    let userId = req.user?.customerId || req.user?.id || null;
     if (!userId && customerEmail) {
       try {
         const userLookup = await client.query('SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [customerEmail]);
@@ -522,7 +527,7 @@ export const placeOrder = async (req, res) => {
 
 export const getUserOrders = async (req, res) => {
   try {
-    const userId = req.user?.id;
+    const userId = req.user?.customerId || req.user?.id || null;
     const userEmail = req.user?.email ? String(req.user.email).trim().toLowerCase() : null;
 
     if (!userId && !userEmail) {
@@ -532,6 +537,8 @@ export const getUserOrders = async (req, res) => {
         orders: [],
       });
     }
+
+    await ensureLogisticsSchema();
 
     let queryText = `
       SELECT 
@@ -637,12 +644,14 @@ export const getUserOrders = async (req, res) => {
 export const getUserOrderById = async (req, res) => {
   try {
     const { id } = req.params;
-    const userId = req.user?.id || null;
+    const userId = req.user?.customerId || req.user?.id || null;
     const userEmail = req.user?.email ? String(req.user.email).trim().toLowerCase() : null;
 
     if (!userId && !userEmail) {
       return res.status(401).json({ success: false, message: 'Authentication required to view order details.' });
     }
+
+    await ensureLogisticsSchema();
 
     let filterClause = '';
     const params = [String(id)];
