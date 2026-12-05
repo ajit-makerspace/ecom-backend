@@ -491,8 +491,8 @@ export const getStoreProductById = async (req, res) => {
           p.price,
           p.old_price AS "oldPrice",
           p.image_url AS "image",
-          p.rating,
-          p.reviews_count AS "reviewsCount",
+          COALESCE((SELECT ROUND(AVG(pr.rating), 1) FROM product_reviews pr WHERE pr.product_id = p.id AND pr.status = 1), 0.0) AS rating,
+          COALESCE((SELECT COUNT(*)::int FROM product_reviews pr WHERE pr.product_id = p.id AND pr.status = 1), 0) AS "reviewsCount",
           ki.quantity AS "includedQuantity"
         FROM kit_items ki
         JOIN products p ON ki.kit_id = p.id
@@ -506,6 +506,8 @@ export const getStoreProductById = async (req, res) => {
         ...k,
         price: parseFloat(k.price || 0),
         oldPrice: k.oldPrice ? parseFloat(k.oldPrice) : null,
+        rating: parseFloat(k.rating || 0),
+        reviewsCount: parseInt(k.reviewsCount || 0, 10),
       }));
     }
 
@@ -521,8 +523,8 @@ export const getStoreProductById = async (req, res) => {
         bl.logo_url AS "brandLogoUrl",
         p.price,
         p.old_price AS "oldPrice",
-        p.rating,
-        p.reviews_count AS "reviewsCount",
+        COALESCE((SELECT ROUND(AVG(pr.rating), 1) FROM product_reviews pr WHERE pr.product_id = p.id AND pr.status = 1), 0.0) AS rating,
+        COALESCE((SELECT COUNT(*)::int FROM product_reviews pr WHERE pr.product_id = p.id AND pr.status = 1), 0) AS "reviewsCount",
         p.image_url AS "image",
         p.is_kit AS "isKit",
         c.name AS "categoryName",
@@ -539,7 +541,7 @@ export const getStoreProductById = async (req, res) => {
       ...r,
       price: parseFloat(r.price || 0),
       oldPrice: r.oldPrice ? parseFloat(r.oldPrice) : null,
-      rating: parseFloat(r.rating || 5.0),
+      rating: parseFloat(r.rating || 0),
       reviewsCount: parseInt(r.reviewsCount || 0, 10),
       image: r.image || '/placeholder.jpg',
     }));
@@ -578,8 +580,8 @@ m.name AS "moduleName",
         p.price,
         p.old_price AS "oldPrice",
         p.stock,
-        p.rating,
-        p.reviews_count AS "reviewsCount",
+        COALESCE((SELECT ROUND(AVG(pr.rating), 1) FROM product_reviews pr WHERE pr.product_id = p.id AND pr.status = 1), 0.0) AS rating,
+        COALESCE((SELECT COUNT(*)::int FROM product_reviews pr WHERE pr.product_id = p.id AND pr.status = 1), 0) AS "reviewsCount",
         p.is_featured AS "isFeatured",
         p.is_kit AS "isKit",
         p.image_url AS "image",
@@ -637,7 +639,7 @@ m.name AS "moduleName",
         ...k,
         price: kitPrice,
         oldPrice: k.oldPrice ? parseFloat(k.oldPrice) : null,
-        rating: parseFloat(k.rating || 5.0),
+        rating: parseFloat(k.rating || 0),
         reviewsCount: parseInt(k.reviewsCount || 0, 10),
         image: k.image || '/placeholder.jpg',
         specifications:
