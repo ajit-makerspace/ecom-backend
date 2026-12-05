@@ -1,9 +1,20 @@
 import db from '../../config/db.js';
 
+const generateBlogSlug = (mainHeading, id) => {
+  const clean = String(mainHeading || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[^\w\s-]/g, '')
+    .replace(/[\s_-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return clean || (id ? `blog-${id}` : 'blog');
+};
+
 // Same shape as the admin controller, so the storefront pages can reuse
 // the same field names (mainHeading, subHeading, description, ...).
 const formatBlog = (row) => ({
   id: String(row.id),
+  slug: generateBlogSlug(row.main_heading, row.id),
   mainHeading: row.main_heading,
   subHeading: row.sub_heading,
   lastUpdate: row.last_update,
@@ -56,29 +67,61 @@ export const getUserBlogs = async (req, res, next) => {
 
 /**
  * GET /api/user/blogs/:id
- * A single published blog. Drafts return 404, same as a missing blog.
+ * Fetch a single published blog by numeric ID or main_heading slug.
+ * Drafts return 404, same as a missing blog.
  */
 export const getUserBlogById = async (req, res, next) => {
   try {
-    const { id } = req.params;
-
-    if (!/^\d+$/.test(id)) {
+    const rawParam = String(req.params.id || '').trim();
+    if (!rawParam) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid blog ID.',
+        message: 'Invalid blog identifier.',
       });
     }
 
-    const result = await db.query(
-      `
-        SELECT ${BLOG_COLUMNS}
-        FROM blogs
-        WHERE id = $1 AND is_active = TRUE
-      `,
-      [id]
-    );
+    const fallbackIdMatch = rawParam.match(/^blog-(\d+)$/i);
+    const numericId = /^\d+$/.test(rawParam)
+      ? rawParam
+      : fallbackIdMatch
+        ? fallbackIdMatch[1]
+        : null;
 
-    if (result.rows.length === 0) {
+    let blogRow = null;
+
+    if (numericId) {
+      const result = await db.query(
+        `
+          SELECT ${BLOG_COLUMNS}
+          FROM blogs
+          WHERE id = $1 AND is_active = TRUE
+        `,
+        [numericId]
+      );
+      blogRow = result.rows[0] || null;
+    } else {
+      const targetSlug = generateBlogSlug(rawParam);
+      const rawLower = rawParam.toLowerCase();
+      const result = await db.query(
+        `
+          SELECT ${BLOG_COLUMNS}
+          FROM blogs
+          WHERE is_active = TRUE
+          ORDER BY created_at DESC, id DESC
+        `
+      );
+      blogRow =
+        result.rows.find((row) => {
+          const rowSlug = generateBlogSlug(row.main_heading, row.id);
+          return (
+            rowSlug === rawLower ||
+            (targetSlug && rowSlug === targetSlug) ||
+            String(row.main_heading || '').trim().toLowerCase() === rawLower
+          );
+        }) || null;
+    }
+
+    if (!blogRow) {
       return res.status(404).json({
         success: false,
         message: 'Blog not found.',
@@ -87,7 +130,7 @@ export const getUserBlogById = async (req, res, next) => {
 
     return res.status(200).json({
       success: true,
-      data: formatBlog(result.rows[0]),
+      data: formatBlog(blogRow),
     });
   } catch (error) {
     next(error);
