@@ -6,6 +6,7 @@ import path from 'node:path';
 import storageService from '../src/services/storageService.js';
 import ftpService from '../src/services/ftpStorageService.js';
 import { convertToWebp } from '../src/controllers/uploadController.js';
+import { createHlsStream } from '../src/utils/optimizeVideo.js';
 import db from '../src/config/db.js';
 
 describe('Storage & WebP Pipeline Test Suite', () => {
@@ -72,6 +73,36 @@ describe('Storage & WebP Pipeline Test Suite', () => {
     assert.equal(pdfResult.isConverted, false);
     assert.equal(pdfResult.mimeType, 'application/pdf');
     assert.equal(pdfResult.ext, '.pdf');
+  });
+
+  test('HLS generation returns the playlist and binary segment files from FFmpeg', async () => {
+    const fakeFfmpegPath = path.join(testTempDir, 'fake-ffmpeg');
+    await fs.promises.writeFile(
+      fakeFfmpegPath,
+      `#!/usr/bin/env node
+import fs from 'node:fs/promises';
+import path from 'node:path';
+const args = process.argv.slice(2);
+const playlistPath = args.at(-1);
+const segmentPattern = args[args.indexOf('-hls_segment_filename') + 1];
+const segmentPath = segmentPattern.replace('%03d', '000');
+await fs.writeFile(segmentPath, Buffer.from('binary segment'));
+await fs.writeFile(playlistPath, '#EXTM3U\\n#EXTINF:4.0,\\n' + path.basename(segmentPath) + '\\n#EXT-X-ENDLIST\\n');
+`
+    );
+    await fs.promises.chmod(fakeFfmpegPath, 0o755);
+
+    const result = await createHlsStream({
+      inputBuffer: Buffer.from('video'),
+      inputExtension: '.mp4',
+      filenamePrefix: 'video-hls-test',
+      ffmpegPath: fakeFfmpegPath,
+    });
+
+    assert.match(result.playlistBuffer.toString(), /#EXT-X-ENDLIST/);
+    assert.equal(result.segments.length, 1);
+    assert.equal(result.segments[0].filename, 'video-hls-test-segment000.ts');
+    assert.equal(result.segments[0].buffer.toString(), 'binary segment');
   });
 
   // 2. Local Storage Driver
