@@ -214,6 +214,7 @@ const MIME_TYPES_MAP = {
   '.ogg': 'video/ogg',
   '.pdf': 'application/pdf',
 };
+const HLS_MIME_TYPE = 'application/vnd.apple.mpegurl';
 
 /**
  * Universal binary streamer handling HTTP 206 partial Range requests (for video)
@@ -301,6 +302,49 @@ app.get(['/api/product-images/:id', '/api/product-images/file/:filename'], async
   }
 });
 
+// HLS media segments are stored beside their playlist and served through the playlist's media ID.
+app.get('/api/media/:id/segments/:segment', async (req, res) => {
+  try {
+    const { id, segment } = req.params;
+    if (!/^\d+$/.test(id) || path.basename(segment) !== segment) {
+      return res.status(404).send('Media segment not found');
+    }
+
+    const { rows } = await db.query(
+      'SELECT mime_type, storage_type, storage_path, filename, folder FROM media_files WHERE id = $1',
+      [id]
+    );
+    if (rows.length === 0 || rows[0].mime_type !== HLS_MIME_TYPE || !rows[0].filename.endsWith('.m3u8')) {
+      return res.status(404).send('Media segment not found');
+    }
+
+    const file = rows[0];
+    const playlistPrefix = file.filename.slice(0, -'.m3u8'.length);
+    if (
+      !segment.startsWith(`${playlistPrefix}-segment`) ||
+      !/^[a-zA-Z0-9_-]+-segment\d+\.ts$/.test(segment)
+    ) {
+      return res.status(404).send('Media segment not found');
+    }
+
+    const storagePath = file.storage_path?.startsWith('/')
+      ? path.posix.join(path.posix.dirname(file.storage_path), segment)
+      : path.posix.join(file.folder, segment);
+    const data = await storageService.readFile({
+      storageType: file.storage_type,
+      storagePath,
+      filename: segment,
+      folder: file.folder,
+    });
+    if (!data) return res.status(404).send('Media segment not found');
+
+    return sendFileBuffer(res, data, segment, req.headers.range, 'video/mp2t');
+  } catch (err) {
+    console.error('Serve HLS Segment Error:', err);
+    return res.status(500).send('Error loading video segment');
+  }
+});
+
 // Storage Service Media Streamer: Streams images & videos from FTP server or local /internal-files
 app.get('/api/media/:id', async (req, res) => {
   try {
@@ -366,6 +410,20 @@ app.get('/api/media/:id', async (req, res) => {
     if (req.query.download === 'true' || req.query.download === '1') {
       const downloadName = file.original_name || file.filename || `file-${id}`;
       res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(downloadName)}"`);
+    }
+
+    if (file.mime_type === HLS_MIME_TYPE) {
+      const playlist = data.toString('utf8').replace(
+        /^(?!#)([^\r\n]+\.ts)$/gm,
+        (_, segment) => `/api/media/${id}/segments/${encodeURIComponent(segment)}`
+      );
+      return sendFileBuffer(
+        res,
+        Buffer.from(playlist),
+        file.filename,
+        null,
+        HLS_MIME_TYPE
+      );
     }
 
     return sendFileBuffer(res, data, file.filename, req.headers.range, file.mime_type);
