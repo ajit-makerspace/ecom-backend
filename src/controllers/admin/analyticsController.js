@@ -1,17 +1,24 @@
 import db from '../../config/db.js';
+import { ORDER_STATUS, resolveOrderStatusId, resolveOrderStatusIds } from '../../services/orderStatusService.js';
 
 // Raw SQL Dashboard Analytics Controller
 export const getDashboardAnalytics = async (req, res) => {
   try {
+    const [cancelledStatusId, pendingProcessingIds] = await Promise.all([
+      resolveOrderStatusId(ORDER_STATUS.CANCELLED),
+      resolveOrderStatusIds([ORDER_STATUS.PENDING, ORDER_STATUS.PROCESSING]),
+    ]);
+
     const prodRes = await db.query('SELECT COUNT(*)::int AS count FROM products WHERE status = 1');
     const catRes = await db.query('SELECT COUNT(*)::int AS count FROM categories WHERE status = 1');
-    const orderRes = await db.query(`
-      SELECT 
+    const orderRes = await db.query(
+      `SELECT 
         COUNT(*)::int AS count, 
-        COALESCE(SUM(CASE WHEN status != 'Cancelled' THEN total_amount ELSE 0 END), 0)::numeric AS revenue,
-        COUNT(CASE WHEN status IN ('Pending', 'Processing') THEN 1 END)::int AS pending_orders
-      FROM orders
-    `);
+        COALESCE(SUM(CASE WHEN status != $1 THEN total_amount ELSE 0 END), 0)::numeric AS revenue,
+        COUNT(CASE WHEN status = ANY($2::int[]) THEN 1 END)::int AS pending_orders
+      FROM orders`,
+      [cancelledStatusId, pendingProcessingIds]
+    );
     const custRes = await db.query(`
       SELECT COUNT(*)::int AS count
       FROM users
@@ -21,8 +28,8 @@ export const getDashboardAnalytics = async (req, res) => {
     `);
 
     // Category distribution based on real product sales
-    const categoryDistributionRes = await db.query(`
-      SELECT 
+    const categoryDistributionRes = await db.query(
+      `SELECT 
         c.id,
         c.name,
         COALESCE(SUM(oi.price * oi.quantity), 0)::numeric AS revenue,
@@ -31,15 +38,16 @@ export const getDashboardAnalytics = async (req, res) => {
       FROM categories c
       LEFT JOIN products p ON p.category_id = c.id
       LEFT JOIN order_items oi ON oi.product_id = p.id
-      LEFT JOIN orders o ON oi.order_id = o.id AND o.status != 'Cancelled'
+      LEFT JOIN orders o ON oi.order_id = o.id AND o.status != $1
       WHERE c.status = 1
       GROUP BY c.id, c.name
-      ORDER BY revenue DESC, product_count DESC
-    `);
+      ORDER BY revenue DESC, product_count DESC`,
+      [cancelledStatusId]
+    );
 
     // Dynamic 7-day revenue & profit
-    const sevenDaysRes = await db.query(`
-      WITH date_series AS (
+    const sevenDaysRes = await db.query(
+      `WITH date_series AS (
         SELECT generate_series(
           CURRENT_DATE - INTERVAL '6 days',
           CURRENT_DATE,
@@ -53,14 +61,15 @@ export const getDashboardAnalytics = async (req, res) => {
         ROUND(COALESCE(SUM(o.total_amount) * 0.35, 0), 2)::numeric AS profit,
         COUNT(o.id)::int AS orders
       FROM date_series ds
-      LEFT JOIN orders o ON DATE(o.created_at) = ds.day AND o.status != 'Cancelled'
+      LEFT JOIN orders o ON DATE(o.created_at) = ds.day AND o.status != $1
       GROUP BY ds.day
-      ORDER BY ds.day ASC
-    `);
+      ORDER BY ds.day ASC`,
+      [cancelledStatusId]
+    );
 
     // Dynamic 30-day revenue & profit
-    const thirtyDaysRes = await db.query(`
-      WITH date_series AS (
+    const thirtyDaysRes = await db.query(
+      `WITH date_series AS (
         SELECT generate_series(
           CURRENT_DATE - INTERVAL '29 days',
           CURRENT_DATE,
@@ -74,14 +83,15 @@ export const getDashboardAnalytics = async (req, res) => {
         ROUND(COALESCE(SUM(o.total_amount) * 0.35, 0), 2)::numeric AS profit,
         COUNT(o.id)::int AS orders
       FROM date_series ds
-      LEFT JOIN orders o ON DATE(o.created_at) = ds.day AND o.status != 'Cancelled'
+      LEFT JOIN orders o ON DATE(o.created_at) = ds.day AND o.status != $1
       GROUP BY ds.day
-      ORDER BY ds.day ASC
-    `);
+      ORDER BY ds.day ASC`,
+      [cancelledStatusId]
+    );
 
     // Dynamic 12-month revenue & profit
-    const twelveMonthsRes = await db.query(`
-      WITH month_series AS (
+    const twelveMonthsRes = await db.query(
+      `WITH month_series AS (
         SELECT generate_series(
           DATE_TRUNC('month', CURRENT_DATE) - INTERVAL '11 months',
           DATE_TRUNC('month', CURRENT_DATE),
@@ -97,23 +107,25 @@ export const getDashboardAnalytics = async (req, res) => {
       FROM month_series ms
       LEFT JOIN orders o 
         ON DATE_TRUNC('month', o.created_at) = ms.month_start 
-        AND o.status != 'Cancelled'
+        AND o.status != $1
       GROUP BY ms.month_start
-      ORDER BY ms.month_start ASC
-    `);
+      ORDER BY ms.month_start ASC`,
+      [cancelledStatusId]
+    );
 
     // Low stock items count (products with stock <= 45)
     const lowStockRes = await db.query('SELECT COUNT(*)::int AS count FROM products WHERE stock <= 45 AND status = 1');
 
     // Real dynamic growth calculation (this month vs last month)
-    const growthRes = await db.query(`
-      SELECT
-        COALESCE(SUM(CASE WHEN DATE_TRUNC('month', created_at) = DATE_TRUNC('month', CURRENT_DATE) AND status != 'Cancelled' THEN total_amount ELSE 0 END), 0)::numeric AS rev_this_month,
-        COALESCE(SUM(CASE WHEN DATE_TRUNC('month', created_at) = DATE_TRUNC('month', CURRENT_DATE - INTERVAL '1 month') AND status != 'Cancelled' THEN total_amount ELSE 0 END), 0)::numeric AS rev_last_month,
-        COUNT(CASE WHEN DATE_TRUNC('month', created_at) = DATE_TRUNC('month', CURRENT_DATE) AND status != 'Cancelled' THEN 1 END)::int AS orders_this_month,
-        COUNT(CASE WHEN DATE_TRUNC('month', created_at) = DATE_TRUNC('month', CURRENT_DATE - INTERVAL '1 month') AND status != 'Cancelled' THEN 1 END)::int AS orders_last_month
-      FROM orders
-    `);
+    const growthRes = await db.query(
+      `SELECT
+        COALESCE(SUM(CASE WHEN DATE_TRUNC('month', created_at) = DATE_TRUNC('month', CURRENT_DATE) AND status != $1 THEN total_amount ELSE 0 END), 0)::numeric AS rev_this_month,
+        COALESCE(SUM(CASE WHEN DATE_TRUNC('month', created_at) = DATE_TRUNC('month', CURRENT_DATE - INTERVAL '1 month') AND status != $1 THEN total_amount ELSE 0 END), 0)::numeric AS rev_last_month,
+        COUNT(CASE WHEN DATE_TRUNC('month', created_at) = DATE_TRUNC('month', CURRENT_DATE) AND status != $1 THEN 1 END)::int AS orders_this_month,
+        COUNT(CASE WHEN DATE_TRUNC('month', created_at) = DATE_TRUNC('month', CURRENT_DATE - INTERVAL '1 month') AND status != $1 THEN 1 END)::int AS orders_last_month
+      FROM orders`,
+      [cancelledStatusId]
+    );
 
     const custGrowthRes = await db.query(`
       SELECT

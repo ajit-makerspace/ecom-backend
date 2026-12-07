@@ -24,6 +24,9 @@ import competitionRoutes from "./routes/admin/competitionBannerRoutes.js"
 import shippingRoutes from './routes/admin/shippingRoutes.js';
 import warehouseRoutes from './routes/admin/warehouseRoutes.js';
 import blogsRoutes from './routes/admin/blogsRoutes.js';
+import mastersRoutes from './routes/admin/mastersRoutes.js';
+import adminTermsRoutes from './routes/admin/termsRoutes.js';
+import userTermsRoutes from './routes/user/userTermsRoutes.js';
 import adminPrototypeRoutes from './routes/admin/adminPrototypeRoutes.js';
 import adminPrintRequestRoutes from './routes/admin/adminPrintRequestRoutes.js';
 import adminPrintMaterialRoutes from './routes/admin/printMaterialRoutes.js'
@@ -570,6 +573,8 @@ app.use('/api/admin', customerLogoRoutes);
 app.use('/api/admin', competitionRoutes);
 app.use('/api/admin', warehouseRoutes);
 app.use('/api/admin', blogsRoutes);
+app.use('/api/admin', mastersRoutes);
+app.use('/api/admin', adminTermsRoutes);
 app.use('/api/admin', userEnquiryRoutes);
 app.use('/api', shippingRoutes);
 app.use('/api', printRequestRoutes);
@@ -590,6 +595,7 @@ app.use('/api/user', userPrintRequestRoutes);
 app.use('/api/user', userBlogsRoute);
 app.use('/api/user', printRequestPaymentRoutes);
 app.use('/api/user', userMaterialRoute);
+app.use('/api/user', userTermsRoutes);
 
 
 

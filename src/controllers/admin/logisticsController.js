@@ -54,17 +54,17 @@ function scopeClause(actor, params) {
   if (actor.type === ACTOR_TYPE.ADMIN) return '';
   params.push(actor.id);
   return ` AND (o.assigned_logistics_id IS NULL OR o.assigned_logistics_id = $${params.length})
-           AND o.status IN ('Processing','Packing','Packed','In Transit','Delivered')`;
+           AND osm.status_name IN ('Processing','Packing','Packed','In Transit','Delivered')`;
 }
 
 const BUCKETS = {
-  awaiting_processing: `o.status = 'Processing'`,
-  awaiting_packing: `o.status = 'Packing' AND o.packing_stage = '${PACKING_STAGE.AWAITING}'`,
-  packing: `o.status = 'Packing' AND o.packing_stage = '${PACKING_STAGE.IN_PROGRESS}'`,
-  ready_for_shipment: `o.status = 'Packed' AND o.handed_over_at IS NULL`,
-  handed_over: `o.status = 'Packed' AND o.handed_over_at IS NOT NULL`,
-  in_transit: `o.status = 'In Transit'`,
-  history: `o.status IN ('In Transit','Delivered')`,
+  awaiting_processing: `osm.status_name = 'Processing'`,
+  awaiting_packing: `osm.status_name = 'Packing' AND o.packing_stage = '${PACKING_STAGE.AWAITING}'`,
+  packing: `osm.status_name = 'Packing' AND o.packing_stage = '${PACKING_STAGE.IN_PROGRESS}'`,
+  ready_for_shipment: `osm.status_name = 'Packed' AND o.handed_over_at IS NULL`,
+  handed_over: `osm.status_name = 'Packed' AND o.handed_over_at IS NOT NULL`,
+  in_transit: `osm.status_name = 'In Transit'`,
+  history: `osm.status_name IN ('In Transit','Delivered')`,
 };
 
 function buildFilters(req, actor) {
@@ -82,7 +82,7 @@ function buildFilters(req, actor) {
   if (status && status !== 'All') {
     const list = String(status).split(',').map((s) => s.trim()).filter(Boolean);
     params.push(list);
-    where += ` AND o.status = ANY($${params.length}::text[])`;
+    where += ` AND osm.status_name = ANY($${params.length}::text[])`;
   }
   if (from && /^\d{4}-\d{2}-\d{2}$/.test(from)) {
     params.push(from);
@@ -108,7 +108,8 @@ function buildFilters(req, actor) {
 const ORDER_LIST_COLUMNS = `
   o.id, o.order_number AS "orderNumber", ${CUSTOMER_DISPLAY_NAME_SQL} AS "customerName",
   o.customer_name AS "shipToName", o.customer_email AS "customerEmail",
-  o.customer_phone AS "customerPhone", o.created_at AS "createdAt", o.status, o.packing_stage AS "packingStage",
+  o.customer_phone AS "customerPhone", o.created_at AS "createdAt",
+  COALESCE(osm.status_name, o.status::text) AS status, o.status AS "statusId", o.packing_stage AS "packingStage",
   o.payment_status AS "paymentStatus", o.payment_method AS "paymentMethod", o.total_amount AS "totalAmount",
   o.shipping_city AS "shippingCity", o.shipping_state AS "shippingState",
   o.shiprocket_awb_code AS "awbCode", o.shiprocket_courier_name AS "courierName", o.tracking_url AS "trackingUrl",
@@ -128,11 +129,20 @@ export const listOrders = async (req, res) => {
     const pageSize = Math.min(Math.max(parseInt(req.query.pageSize, 10) || 25, 1), 100);
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
 
-    const countRes = await db.query(`SELECT COUNT(*)::int AS n FROM orders o LEFT JOIN users u ON u.id = o.user_id ${where}`, params);
+    const countRes = await db.query(
+      `SELECT COUNT(*)::int AS n
+       FROM orders o
+       LEFT JOIN public.order_status_masters osm ON osm.id = o.status
+       LEFT JOIN users u ON u.id = o.user_id
+       ${where}`,
+      params
+    );
     const listParams = [...params, pageSize, (page - 1) * pageSize];
     const { rows } = await db.query(
       `SELECT ${ORDER_LIST_COLUMNS}
-       FROM orders o LEFT JOIN admin_users a ON a.id = o.assigned_logistics_id
+       FROM orders o
+       LEFT JOIN public.order_status_masters osm ON osm.id = o.status
+       LEFT JOIN admin_users a ON a.id = o.assigned_logistics_id
        LEFT JOIN users u ON u.id = o.user_id
        ${where}
        ORDER BY o.created_at DESC, o.id DESC
@@ -163,16 +173,19 @@ export const getSummary = async (req, res) => {
       .join(', ');
     const { rows } = await db.query(
       `SELECT COUNT(*)::int AS total,
-         COUNT(*) FILTER (WHERE o.status = 'Processing')::int AS processing,
-         COUNT(*) FILTER (WHERE o.status = 'Packing')::int AS packing,
-         COUNT(*) FILTER (WHERE o.status = 'Packed')::int AS packed,
-         COUNT(*) FILTER (WHERE o.status = 'In Transit')::int AS "inTransit",
-         COUNT(*) FILTER (WHERE o.status = 'Delivered')::int AS delivered,
-         COUNT(*) FILTER (WHERE o.status = 'On Hold')::int AS "onHold",
-         COUNT(*) FILTER (WHERE o.status = 'Pending')::int AS pending,
-         COUNT(*) FILTER (WHERE o.status = 'Cancelled')::int AS cancelled,
+         COUNT(*) FILTER (WHERE osm.status_name = 'Processing')::int AS processing,
+         COUNT(*) FILTER (WHERE osm.status_name = 'Packing')::int AS packing,
+         COUNT(*) FILTER (WHERE osm.status_name = 'Packed')::int AS packed,
+         COUNT(*) FILTER (WHERE osm.status_name = 'In Transit')::int AS "inTransit",
+         COUNT(*) FILTER (WHERE osm.status_name = 'Delivered')::int AS delivered,
+         COUNT(*) FILTER (WHERE osm.status_name = 'On Hold')::int AS "onHold",
+         COUNT(*) FILTER (WHERE osm.status_name = 'Pending')::int AS pending,
+         COUNT(*) FILTER (WHERE osm.status_name = 'Cancelled')::int AS cancelled,
          ${bucketSelects}
-       FROM orders o LEFT JOIN users u ON u.id = o.user_id ${where}`,
+       FROM orders o
+       LEFT JOIN public.order_status_masters osm ON osm.id = o.status
+       LEFT JOIN users u ON u.id = o.user_id
+       ${where}`,
       params
     );
     return res.json({ success: true, summary: rows[0] });
@@ -193,15 +206,19 @@ export const getOrderDetail = async (req, res) => {
     const params = [id];
     const scope = scopeClause(actor, params);
     const { rows } = await db.query(
-      `SELECT o.*, NULLIF(TRIM(CONCAT(a.first_name, ' ', a.last_name)), '') AS assigned_staff_name, a.email AS assigned_staff_email,
+      `SELECT o.*, COALESCE(osm.status_name, o.status::text) AS status_name, o.status AS status_id,
+              NULLIF(TRIM(CONCAT(a.first_name, ' ', a.last_name)), '') AS assigned_staff_name, a.email AS assigned_staff_email,
               ${CUSTOMER_DISPLAY_NAME_SQL} AS customer_display_name
-       FROM orders o LEFT JOIN admin_users a ON a.id = o.assigned_logistics_id
+       FROM orders o
+       LEFT JOIN public.order_status_masters osm ON osm.id = o.status
+       LEFT JOIN admin_users a ON a.id = o.assigned_logistics_id
        LEFT JOIN users u ON u.id = o.user_id
        WHERE o.id = $1${scope}`,
       params
     );
     const o = rows[0];
     if (!o) return res.status(404).json({ success: false, message: 'Order not found.' });
+    o.status = o.status_name || o.status;
 
     const [items, history, events, shipments, handovers, assignments, delivery] = await Promise.all([
       db.query(
@@ -261,6 +278,7 @@ export const getOrderDetail = async (req, res) => {
         id: o.id,
         orderNumber: o.order_number,
         status: o.status,
+        statusId: o.status_id,
         packingStage: o.packing_stage,
         createdAt: o.created_at,
         customer: {
@@ -413,8 +431,10 @@ export const listStaff = async (req, res) => {
   try {
     await ensureLogisticsSchema();
     const { rows } = await db.query(
-      `SELECT a.*, (SELECT COUNT(*) FROM orders o WHERE o.assigned_logistics_id = a.id
-                     AND o.status IN ('Processing','Packing','Packed')) AS active_orders
+      `SELECT a.*, (SELECT COUNT(*) FROM orders o
+                     LEFT JOIN public.order_status_masters osm ON osm.id = o.status
+                     WHERE o.assigned_logistics_id = a.id
+                     AND osm.status_name IN ('Processing','Packing','Packed')) AS active_orders
        FROM admin_users a WHERE a.user_type = $1 ORDER BY a.created_at DESC`,
       [STAFF_TYPE]
     );

@@ -58,11 +58,29 @@ EXCEPTION WHEN others THEN
   NULL;
 END $$;
 
--- Legacy "Shipped" is "In Transit" in the new lifecycle
-UPDATE orders SET status = 'In Transit', in_transit_at = COALESCE(in_transit_at, updated_at)
-WHERE status = 'Shipped';
-UPDATE orders SET delivered_at = COALESCE(delivered_at, delivery_date, updated_at)
-WHERE status = 'Delivered' AND delivered_at IS NULL;
+-- Legacy "Shipped" -> "In Transit" backfill (type-safe whether orders.status is varchar or integer)
+DO $$
+DECLARE
+  v_status_type TEXT;
+BEGIN
+  SELECT data_type INTO v_status_type
+  FROM information_schema.columns
+  WHERE table_schema = 'public' AND table_name = 'orders' AND column_name = 'status';
+
+  IF v_status_type = 'integer' THEN
+    UPDATE orders o
+    SET delivered_at = COALESCE(o.delivered_at, o.delivery_date, o.updated_at)
+    FROM public.order_status_masters osm
+    WHERE osm.id = o.status
+      AND LOWER(osm.status_name) = 'delivered'
+      AND o.delivered_at IS NULL;
+  ELSE
+    UPDATE orders SET status = 'In Transit', in_transit_at = COALESCE(in_transit_at, updated_at)
+    WHERE status = 'Shipped';
+    UPDATE orders SET delivered_at = COALESCE(delivered_at, delivery_date, updated_at)
+    WHERE status = 'Delivered' AND delivered_at IS NULL;
+  END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at DESC);

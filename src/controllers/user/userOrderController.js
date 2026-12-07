@@ -11,6 +11,7 @@ import {
 import { withSavepoint, PAYMENT_UPSERT_CONFLICT } from '../../services/razorpayCheckoutService.js';
 import { upsertUserGst } from '../../services/userGstService.js';
 import { recordOrderPlaced, ORDER_STATUS } from '../../services/orderLifecycleService.js';
+import { resolveOrderStatusId, dispatchOrderWhatsappMessage } from '../../services/orderStatusService.js';
 import { normalizeIndianPhone, isValidIndianPhone, isValidPincode, gstinError, isValidBusinessName } from '../../utils/validators.js';
 import { ensureLogisticsSchema } from '../../services/logisticsSchema.js';
 
@@ -24,7 +25,12 @@ async function ensureOrderColumns() {
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS razorpay_signature TEXT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_date TIMESTAMPTZ;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(64) UNIQUE;
-      UPDATE orders SET delivery_date = updated_at WHERE LOWER(status) = 'delivered' AND delivery_date IS NULL;
+      UPDATE orders o
+      SET delivery_date = o.updated_at
+      FROM public.order_status_masters osm
+      WHERE osm.id = o.status
+        AND LOWER(osm.status_name) = 'delivered'
+        AND o.delivery_date IS NULL;
       UPDATE orders o
       SET user_id = u.id
       FROM users u
@@ -79,7 +85,8 @@ export const placeOrder = async (req, res) => {
           o.id,
           o.order_number AS "orderNumber",
           o.total_amount AS "totalAmount",
-          o.status,
+          COALESCE(osm.status_name, o.status::text) AS status,
+          o.status AS "statusId",
           o.payment_status AS "paymentStatus",
           o.payment_method AS "paymentMethod",
           o.created_at AS "createdAt",
@@ -98,9 +105,10 @@ export const placeOrder = async (req, res) => {
             '[]'
           ) AS items
         FROM orders o
+        LEFT JOIN public.order_status_masters osm ON osm.id = o.status
         LEFT JOIN order_items oi ON o.id = oi.order_id
         WHERE o.idempotency_key = $1
-        GROUP BY o.id`,
+        GROUP BY o.id, osm.status_name`,
         [idempotencyKey]
       );
 
@@ -273,6 +281,7 @@ export const placeOrder = async (req, res) => {
     // Every new order enters the lifecycle at Processing; logistics can only approve
     // it for packing once payment_status is Paid.
     const finalStatus = ORDER_STATUS.PROCESSING;
+    const finalStatusId = await resolveOrderStatusId(finalStatus, client);
     const finalPaymentStatus = 'Pending';
     const rzpOrderId = null;
     const rzpPaymentId = null;
@@ -303,7 +312,7 @@ export const placeOrder = async (req, res) => {
       shippingFee,
       tax,
       totalAmount,
-      finalStatus,
+      finalStatusId,
       finalPaymentStatus,
       String(finalPaymentMethod).trim(),
       notes ? String(notes).trim() : null,
@@ -415,6 +424,18 @@ export const placeOrder = async (req, res) => {
     await client.query('COMMIT');
     transactionStarted = false;
 
+    dispatchOrderWhatsappMessage(
+      {
+        id: createdOrder.id,
+        order_number: createdOrder.order_number,
+        customer_name: customerName,
+        customer_phone: customerPhone,
+        total_amount: totalAmount,
+        status: finalStatus,
+      },
+      finalStatusId
+    ).catch(() => {});
+
     // Trigger Order Confirmation Email
     if (customerEmail) {
       emailService
@@ -451,7 +472,8 @@ export const placeOrder = async (req, res) => {
         id: createdOrder.id,
         orderNumber: createdOrder.order_number,
         totalAmount: parseFloat(createdOrder.total_amount),
-        status: createdOrder.status,
+        status: finalStatus,
+        statusId: createdOrder.status,
         createdAt: createdOrder.created_at,
         itemCount: validatedItems.reduce((acc, it) => acc + it.quantity, 0),
         items: validatedItems,
@@ -481,8 +503,12 @@ export const placeOrder = async (req, res) => {
       if (idempotencyKey) {
         try {
           const raceRes = await db.query(
-            `SELECT id, order_number AS "orderNumber", total_amount AS "totalAmount", status, payment_status AS "paymentStatus", payment_method AS "paymentMethod", created_at AS "createdAt"
-             FROM orders WHERE idempotency_key = $1`,
+            `SELECT o.id, o.order_number AS "orderNumber", o.total_amount AS "totalAmount",
+                    COALESCE(osm.status_name, o.status::text) AS status, o.status AS "statusId",
+                    o.payment_status AS "paymentStatus", o.payment_method AS "paymentMethod", o.created_at AS "createdAt"
+             FROM orders o
+             LEFT JOIN public.order_status_masters osm ON osm.id = o.status
+             WHERE o.idempotency_key = $1`,
             [idempotencyKey]
           );
           if (raceRes.rows.length > 0) {
@@ -544,7 +570,8 @@ export const getUserOrders = async (req, res) => {
         o.shipping_fee AS "shippingFee",
         o.tax,
         o.total_amount AS "totalAmount",
-        o.status,
+        COALESCE(osm.status_name, o.status::text) AS status,
+        o.status AS "statusId",
         o.payment_status AS "paymentStatus",
         o.payment_method AS "paymentMethod",
         o.razorpay_order_id AS "razorpayOrderId",
@@ -588,6 +615,7 @@ export const getUserOrders = async (req, res) => {
           '[]'
         ) AS items
       FROM orders o
+      LEFT JOIN public.order_status_masters osm ON osm.id = o.status
       LEFT JOIN order_items oi ON o.id = oi.order_id
       LEFT JOIN LATERAL (
         SELECT id, provider_payment_id, status FROM payments WHERE order_id = o.id ORDER BY created_at DESC LIMIT 1
@@ -606,7 +634,7 @@ export const getUserOrders = async (req, res) => {
       queryText += ` WHERE (o.user_id IS NULL AND LOWER(o.customer_email) = $1)`;
     }
 
-    queryText += ` GROUP BY o.id, p.id, p.provider_payment_id, p.status ORDER BY o.id DESC LIMIT 50`;
+    queryText += ` GROUP BY o.id, osm.status_name, p.id, p.provider_payment_id, p.status ORDER BY o.id DESC LIMIT 50`;
 
     const { rows } = await db.query(queryText, params);
 
@@ -677,7 +705,8 @@ export const getUserOrderById = async (req, res) => {
         o.shipping_fee AS "shippingFee",
         o.tax,
         o.total_amount AS "totalAmount",
-        o.status,
+        COALESCE(osm.status_name, o.status::text) AS status,
+        o.status AS "statusId",
         o.payment_status AS "paymentStatus",
         o.payment_method AS "paymentMethod",
         o.razorpay_order_id AS "razorpayOrderId",
@@ -721,12 +750,13 @@ export const getUserOrderById = async (req, res) => {
           '[]'
         ) AS items
       FROM orders o
+      LEFT JOIN public.order_status_masters osm ON osm.id = o.status
       LEFT JOIN order_items oi ON o.id = oi.order_id
       LEFT JOIN LATERAL (
         SELECT id, provider_payment_id, status FROM payments WHERE order_id = o.id ORDER BY created_at DESC LIMIT 1
       ) p ON true
       WHERE (o.id::text = $1::text OR o.order_number::text = $1::text) ${filterClause}
-      GROUP BY o.id, p.id, p.provider_payment_id, p.status`,
+      GROUP BY o.id, osm.status_name, p.id, p.provider_payment_id, p.status`,
       params
     );
 
