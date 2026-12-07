@@ -2,6 +2,12 @@ import db from '../config/db.js';
 import emailService from './emailService.js';
 import { ensureLogisticsSchema } from './logisticsSchema.js';
 import { currentCustomerName } from '../utils/customerName.js';
+import {
+  ORDER_STATUS,
+  resolveOrderStatusId,
+  normalizeOrderStatusFields,
+  dispatchOrderWhatsappMessage,
+} from './orderStatusService.js';
 
 /**
  * Order lifecycle
@@ -18,16 +24,7 @@ import { currentCustomerName } from '../utils/customerName.js';
  * transaction.
  */
 
-export const ORDER_STATUS = Object.freeze({
-  PENDING: 'Pending',
-  ON_HOLD: 'On Hold',
-  PROCESSING: 'Processing',
-  PACKING: 'Packing',
-  PACKED: 'Packed',
-  IN_TRANSIT: 'In Transit',
-  DELIVERED: 'Delivered',
-  CANCELLED: 'Cancelled',
-});
+export { ORDER_STATUS };
 
 export const LIFECYCLE_STEPS = [
   'Order Placed',
@@ -79,9 +76,16 @@ export const SHIPROCKET_ACTOR = Object.freeze({ type: ACTOR_TYPE.SHIPROCKET, id:
 export async function lockOrder(client, orderId) {
   const id = String(orderId || '');
   if (!/^\d+$/.test(id)) throw new LifecycleError(400, 'Invalid order id.', 'INVALID_ORDER_ID');
-  const { rows } = await client.query('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [id]);
+  const { rows } = await client.query(
+    `SELECT o.*, osm.status_name AS status_name, o.status AS status_id
+     FROM orders o
+     LEFT JOIN public.order_status_masters osm ON osm.id = o.status
+     WHERE o.id = $1
+     FOR UPDATE OF o`,
+    [id]
+  );
   if (rows.length === 0) throw new LifecycleError(404, 'Order not found.', 'ORDER_NOT_FOUND');
-  return rows[0];
+  return normalizeOrderStatusFields(rows[0]);
 }
 
 export async function recordHistory(client, { orderId, event, from = null, to = null, actor, note = null, metadata = {} }) {
@@ -211,9 +215,10 @@ const ACTIONS = {
       if (!isPaid(order)) {
         throw new LifecycleError(409, 'Payment has not been received for this order yet.', 'PAYMENT_PENDING');
       }
+      const packingStatusId = await resolveOrderStatusId(ORDER_STATUS.PACKING, client);
       await client.query(
         `UPDATE orders SET status = $1, packing_stage = $2, approved_at = NOW(), updated_at = NOW() WHERE id = $3`,
-        [ORDER_STATUS.PACKING, PACKING_STAGE.AWAITING, order.id]
+        [packingStatusId, PACKING_STAGE.AWAITING, order.id]
       );
       return { event: 'APPROVED_FOR_PACKING', to: ORDER_STATUS.PACKING, note: input?.note || null };
     },
@@ -245,13 +250,14 @@ const ACTIONS = {
       const length = parseDimension(input?.packageLengthCm, 'Package length (cm)', 200);
       const breadth = parseDimension(input?.packageBreadthCm, 'Package breadth (cm)', 200);
       const height = parseDimension(input?.packageHeightCm, 'Package height (cm)', 200);
+      const packedStatusId = await resolveOrderStatusId(ORDER_STATUS.PACKED, client);
       await client.query(
         `UPDATE orders
          SET status = $1, packing_stage = $2, packed_at = NOW(),
              package_weight_kg = $3, package_length_cm = $4, package_breadth_cm = $5, package_height_cm = $6,
              updated_at = NOW()
          WHERE id = $7`,
-        [ORDER_STATUS.PACKED, PACKING_STAGE.PACKED, weight, length, breadth, height, order.id]
+        [packedStatusId, PACKING_STAGE.PACKED, weight, length, breadth, height, order.id]
       );
       return {
         event: 'PACKED',
@@ -320,8 +326,9 @@ const ACTIONS = {
     async run(client, order, actor, input) {
       requireStatus(order, [ORDER_STATUS.PROCESSING, ORDER_STATUS.PACKING]);
       const note = requireNote(input, 'A reason for putting the order on hold');
+      const onHoldStatusId = await resolveOrderStatusId(ORDER_STATUS.ON_HOLD, client);
       await client.query(`UPDATE orders SET status = $1, packing_stage = NULL, updated_at = NOW() WHERE id = $2`, [
-        ORDER_STATUS.ON_HOLD,
+        onHoldStatusId,
         order.id,
       ]);
       return { event: 'ON_HOLD', to: ORDER_STATUS.ON_HOLD, note };
@@ -334,8 +341,9 @@ const ACTIONS = {
     async run(client, order, actor, input) {
       requireStatus(order, [ORDER_STATUS.ON_HOLD, ORDER_STATUS.PENDING]);
       const note = requireNote(input, 'A note explaining the release');
+      const processingStatusId = await resolveOrderStatusId(ORDER_STATUS.PROCESSING, client);
       await client.query(`UPDATE orders SET status = $1, packing_stage = NULL, updated_at = NOW() WHERE id = $2`, [
-        ORDER_STATUS.PROCESSING,
+        processingStatusId,
         order.id,
       ]);
       return { event: 'RELEASED', to: ORDER_STATUS.PROCESSING, note };
@@ -350,8 +358,9 @@ const ACTIONS = {
       requireStatus(order, [ORDER_STATUS.PENDING, ORDER_STATUS.ON_HOLD, ORDER_STATUS.PROCESSING]);
       const note = requireNote(input, 'A payment reference');
       const to = order.status === ORDER_STATUS.PENDING ? ORDER_STATUS.PROCESSING : order.status;
+      const toStatusId = await resolveOrderStatusId(to, client);
       await client.query(`UPDATE orders SET payment_status = 'Paid', status = $1, updated_at = NOW() WHERE id = $2`, [
-        to,
+        toStatusId,
         order.id,
       ]);
       return { event: 'PAYMENT_RECEIVED', to, note, metadata: { previousPaymentStatus: order.payment_status } };
@@ -384,10 +393,11 @@ const ACTIONS = {
       }
       // A paid order needs a refund; we never claim it was refunded automatically.
       const paymentStatus = isPaid(order) ? 'Refund Pending' : order.payment_status;
+      const cancelledStatusId = await resolveOrderStatusId(ORDER_STATUS.CANCELLED, client);
       await client.query(
         `UPDATE orders SET status = $1, payment_status = $2, packing_stage = NULL, cancelled_at = NOW(), updated_at = NOW()
          WHERE id = $3`,
-        [ORDER_STATUS.CANCELLED, paymentStatus, order.id]
+        [cancelledStatusId, paymentStatus, order.id]
       );
       return {
         event: 'CANCELLED',
@@ -490,6 +500,7 @@ export async function performOrderAction({ orderId, action, actor, input = {} })
     inTx = true;
     const order = await lockOrder(client, orderId);
     const before = order.status;
+    const beforeStatusId = order.status_id;
     if (!def.skipOwnership) await ensureCanActOn(client, order, actor);
 
     const result = await def.run(client, order, actor, input);
@@ -504,12 +515,22 @@ export async function performOrderAction({ orderId, action, actor, input = {} })
         metadata: result.metadata || {},
       });
     }
-    const { rows } = await client.query('SELECT * FROM orders WHERE id = $1', [order.id]);
+    const { rows } = await client.query(
+      `SELECT o.*, osm.status_name AS status_name, o.status AS status_id
+       FROM orders o
+       LEFT JOIN public.order_status_masters osm ON osm.id = o.status
+       WHERE o.id = $1`,
+      [order.id]
+    );
     await client.query('COMMIT');
     inTx = false;
 
-    if (result.notifyCustomer) sendStatusEmail(rows[0], rows[0].status, before).catch(() => {});
-    return { order: rows[0], event: result.event || action };
+    const updatedOrder = normalizeOrderStatusFields(rows[0]);
+    if (result.notifyCustomer) sendStatusEmail(updatedOrder, updatedOrder.status, before).catch(() => {});
+    if (updatedOrder?.status_id && updatedOrder.status_id !== beforeStatusId) {
+      dispatchOrderWhatsappMessage(updatedOrder, updatedOrder.status_id).catch(() => {});
+    }
+    return { order: updatedOrder, event: result.event || action };
   } catch (err) {
     if (inTx) await client.query('ROLLBACK').catch(() => {});
     throw err;
@@ -529,9 +550,10 @@ export async function applyCarrierTransition(client, order, { target, eventTime,
 
   if (target === ORDER_STATUS.IN_TRANSIT) {
     if (order.status !== ORDER_STATUS.PACKED) return false;
+    const inTransitStatusId = await resolveOrderStatusId(ORDER_STATUS.IN_TRANSIT, client);
     await client.query(
       `UPDATE orders SET status = $1, in_transit_at = $2, updated_at = NOW() WHERE id = $3`,
-      [ORDER_STATUS.IN_TRANSIT, at, order.id]
+      [inTransitStatusId, at, order.id]
     );
     await recordHistory(client, {
       orderId: order.id,
@@ -544,19 +566,21 @@ export async function applyCarrierTransition(client, order, { target, eventTime,
     });
     const prev = order.status;
     order.status = ORDER_STATUS.IN_TRANSIT;
+    order.status_id = inTransitStatusId;
     order.in_transit_at = at;
-    return { from: prev, to: ORDER_STATUS.IN_TRANSIT };
+    return { from: prev, to: ORDER_STATUS.IN_TRANSIT, statusId: inTransitStatusId };
   }
 
   if (target === ORDER_STATUS.DELIVERED) {
     if (![ORDER_STATUS.PACKED, ORDER_STATUS.IN_TRANSIT].includes(order.status)) return false;
     if (!confirmedVia) throw new Error('Delivered requires a verified Shiprocket confirmation.');
+    const deliveredStatusId = await resolveOrderStatusId(ORDER_STATUS.DELIVERED, client);
     await client.query(
       `UPDATE orders
        SET status = $1, delivered_at = $2, delivery_date = $2,
            in_transit_at = COALESCE(in_transit_at, $2), updated_at = NOW()
        WHERE id = $3`,
-      [ORDER_STATUS.DELIVERED, at, order.id]
+      [deliveredStatusId, at, order.id]
     );
     await recordHistory(client, {
       orderId: order.id,
@@ -569,8 +593,9 @@ export async function applyCarrierTransition(client, order, { target, eventTime,
     });
     const prev = order.status;
     order.status = ORDER_STATUS.DELIVERED;
+    order.status_id = deliveredStatusId;
     order.delivered_at = at;
-    return { from: prev, to: ORDER_STATUS.DELIVERED };
+    return { from: prev, to: ORDER_STATUS.DELIVERED, statusId: deliveredStatusId };
   }
   return false;
 }
@@ -578,6 +603,7 @@ export async function applyCarrierTransition(client, order, { target, eventTime,
 export function notifyCarrierTransition(order, change) {
   if (change && [ORDER_STATUS.IN_TRANSIT, ORDER_STATUS.DELIVERED].includes(change.to)) {
     sendStatusEmail(order, change.to, change.from).catch(() => {});
+    dispatchOrderWhatsappMessage(order, change.statusId || order.status_id || change.to).catch(() => {});
   }
 }
 

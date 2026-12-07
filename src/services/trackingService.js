@@ -8,6 +8,7 @@ import {
   applyCarrierTransition,
   notifyCarrierTransition,
 } from './orderLifecycleService.js';
+import { resolveOrderStatusIds, normalizeOrderStatusFields } from './orderStatusService.js';
 
 /**
  * Shiprocket tracking ingestion (webhook + API polling).
@@ -119,8 +120,9 @@ function normalizeScan(scan) {
 
 async function findOrderForAwb(client, { awb, srOrderId, channelOrderId }) {
   const { rows } = await client.query(
-    `SELECT o.*, s.id AS live_shipment_id
+    `SELECT o.*, COALESCE(osm.status_name, o.status::text) AS status_name, o.status AS status_id, s.id AS live_shipment_id
      FROM orders o
+     LEFT JOIN public.order_status_masters osm ON osm.id = o.status
      LEFT JOIN LATERAL (
        SELECT id FROM shipments WHERE order_id = o.id AND status <> ALL($4::text[]) ORDER BY id DESC LIMIT 1
      ) s ON true
@@ -132,7 +134,7 @@ async function findOrderForAwb(client, { awb, srOrderId, channelOrderId }) {
      FOR UPDATE OF o`,
     [awb || null, srOrderId ? String(srOrderId) : null, channelOrderId ? String(channelOrderId) : null, LIVE_SHIPMENT_EXCLUDED]
   );
-  return rows[0] || null;
+  return normalizeOrderStatusFields(rows[0]) || null;
 }
 
 async function storeEvents(client, order, { awb, scans, current, source }) {
@@ -422,12 +424,13 @@ export async function processTrackingWebhook(rawBody, payload) {
 export async function runTrackingSync({ limit = 50 } = {}) {
   await ensureLogisticsSchema();
   if (!shiprocketService.isConfigured()) return { checked: 0, skipped: 'NOT_CONFIGURED' };
+  const targetStatusIds = await resolveOrderStatusIds([ORDER_STATUS.PACKED, ORDER_STATUS.IN_TRANSIT]);
   const { rows } = await db.query(
     `SELECT id FROM orders
-     WHERE shiprocket_awb_code IS NOT NULL AND status IN ($1, $2)
+     WHERE shiprocket_awb_code IS NOT NULL AND status = ANY($1::int[])
      ORDER BY tracking_synced_at ASC NULLS FIRST
-     LIMIT $3`,
-    [ORDER_STATUS.PACKED, ORDER_STATUS.IN_TRANSIT, limit]
+     LIMIT $2`,
+    [targetStatusIds, limit]
   );
   let changed = 0;
   for (const r of rows) {

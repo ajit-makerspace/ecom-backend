@@ -22,7 +22,8 @@ export const getOrders = async (req, res) => {
         o.shipping_fee AS "shippingFee",
         o.tax,
         o.total_amount AS "totalAmount",
-        o.status,
+        COALESCE(osm.status_name, o.status::text) AS status,
+        o.status AS "statusId",
         o.payment_status AS "paymentStatus",
         o.payment_method AS "paymentMethod",
         o.razorpay_order_id AS "razorpayOrderId",
@@ -60,12 +61,13 @@ export const getOrders = async (req, res) => {
           '[]'
         ) AS items
       FROM orders o
+      LEFT JOIN public.order_status_masters osm ON osm.id = o.status
       LEFT JOIN users u ON u.id = o.user_id
       LEFT JOIN order_items oi ON o.id = oi.order_id
       LEFT JOIN LATERAL (
         SELECT id, provider_payment_id, status FROM payments WHERE order_id = o.id ORDER BY created_at DESC LIMIT 1
       ) p ON true
-      GROUP BY o.id, u.id, p.id, p.provider_payment_id, p.status
+      GROUP BY o.id, osm.status_name, u.id, p.id, p.provider_payment_id, p.status
       ORDER BY o.id DESC
     `);
 
@@ -139,6 +141,7 @@ export const updateOrderStatus = async (req, res) => {
         id: String(order.id),
         orderNumber: order.order_number,
         status: order.status,
+        statusId: order.status_id,
         paymentStatus: order.payment_status,
         deliveryDate: order.delivery_date,
         updatedAt: order.updated_at,

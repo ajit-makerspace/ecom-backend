@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import db from '../config/db.js';
 import { generateOrderNumber } from '../utils/orderNumberGenerator.js';
 import { recordOrderPlaced } from './orderLifecycleService.js';
+import { resolveOrderStatusId, dispatchOrderWhatsappMessage } from './orderStatusService.js';
 import { upsertUserGst } from './userGstService.js';
 import { normalizeIndianPhone, isValidIndianPhone, isValidPincode, gstinError, isValidBusinessName } from '../utils/validators.js';
 import {
@@ -300,6 +301,7 @@ function existingOrderResponse(row, paymentId) {
     orderNumber: row.order_number,
     totalAmount: parseFloat(row.total_amount || 0),
     status: row.status,
+    statusId: row.status_id ?? null,
     paymentStatus: row.payment_status,
     paymentMethod: 'Razorpay',
     razorpayPaymentId: paymentId,
@@ -336,8 +338,12 @@ export async function finalizePaidCheckout({ payment, signature = null, fallback
     // A payment that was already finalised by the pre-snapshot code has a
     // payments row; never create a second order for it.
     const { rows: priorRows } = await db.query(
-      `SELECT o.id, o.order_number, o.total_amount, o.status, o.payment_status, o.created_at
-       FROM payments p JOIN orders o ON o.id = p.order_id
+      `SELECT o.id, o.order_number, o.total_amount,
+              COALESCE(osm.status_name, o.status::text) AS status, o.status AS status_id,
+              o.payment_status, o.created_at
+       FROM payments p
+       JOIN orders o ON o.id = p.order_id
+       LEFT JOIN public.order_status_masters osm ON osm.id = o.status
        WHERE p.provider_order_id = $1 OR p.provider_payment_id = $2
        LIMIT 1`,
       [razorpayOrderId, razorpayPaymentId]
@@ -398,7 +404,12 @@ export async function finalizePaidCheckout({ payment, signature = null, fallback
 
     if (checkout.status === CHECKOUT_STATUS.COMPLETED && checkout.order_id) {
       const { rows: orderRows } = await client.query(
-        'SELECT id, order_number, total_amount, status, payment_status, created_at FROM orders WHERE id = $1',
+        `SELECT o.id, o.order_number, o.total_amount,
+                COALESCE(osm.status_name, o.status::text) AS status, o.status AS status_id,
+                o.payment_status, o.created_at
+         FROM orders o
+         LEFT JOIN public.order_status_masters osm ON osm.id = o.status
+         WHERE o.id = $1`,
         [checkout.order_id]
       );
       await client.query('COMMIT');
@@ -464,6 +475,9 @@ export async function finalizePaidCheckout({ payment, signature = null, fallback
       ? `INV-${Date.now().toString().slice(-6)}-${crypto.randomInt(1000, 10000)}`
       : null;
 
+    const initialStatusName = onHold ? HOLD_ORDER_STATUS : 'Processing';
+    const initialStatusId = await resolveOrderStatusId(initialStatusName, client);
+
     const { rows: orderRows } = await client.query(
       `INSERT INTO orders (
         order_number, user_id, customer_name, customer_email, customer_phone,
@@ -495,7 +509,7 @@ export async function finalizePaidCheckout({ payment, signature = null, fallback
         checkout.tax,
         // Record what the customer actually paid.
         Number.isFinite(paidPaise) ? round2(paidPaise / 100) : checkout.total_amount,
-        onHold ? HOLD_ORDER_STATUS : 'Processing',
+        initialStatusId,
         notes,
         razorpayOrderId,
         razorpayPaymentId,
@@ -542,7 +556,7 @@ export async function finalizePaidCheckout({ payment, signature = null, fallback
     await withSavepoint(client, 'sp_order_history', () =>
       recordOrderPlaced(client, {
         orderId: createdOrder.id,
-        status: createdOrder.status,
+        status: initialStatusName,
         paymentStatus: 'Paid',
         source: 'razorpay',
         note: onHold ? `On hold: ${holdReasons.join(' ')}` : `Razorpay payment ${razorpayPaymentId}`,
@@ -579,6 +593,18 @@ export async function finalizePaidCheckout({ payment, signature = null, fallback
     await client.query('COMMIT');
     inTx = false;
 
+    dispatchOrderWhatsappMessage(
+      {
+        id: createdOrder.id,
+        order_number: createdOrder.order_number,
+        customer_name: customerName,
+        customer_phone: orderData.phone || null,
+        total_amount: createdOrder.total_amount,
+        status: initialStatusName,
+      },
+      initialStatusId
+    ).catch(() => {});
+
     if (onHold) {
       console.warn(
         `[Checkout] Order ${createdOrder.order_number} placed ON HOLD (Razorpay ${razorpayPaymentId}): ${holdReasons.join(' ')}`
@@ -593,7 +619,8 @@ export async function finalizePaidCheckout({ payment, signature = null, fallback
         id: createdOrder.id,
         orderNumber: createdOrder.order_number,
         totalAmount: parseFloat(createdOrder.total_amount),
-        status: createdOrder.status,
+        status: initialStatusName,
+        statusId: createdOrder.status,
         paymentStatus: createdOrder.payment_status,
         paymentMethod: 'Razorpay',
         razorpayPaymentId,

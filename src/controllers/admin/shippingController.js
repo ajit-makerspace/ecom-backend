@@ -270,9 +270,14 @@ export const generateLabel = async (req, res) => {
 export const trackShipment = async (req, res) => {
   try {
     const { rows } = await db.query(
-      `SELECT id, user_id, customer_email, order_number, status, shiprocket_awb_code, shiprocket_courier_name,
-              tracking_url, tracking_status, tracking_synced_at, created_at, packed_at, in_transit_at, delivered_at
-       FROM orders WHERE id::text = $1::text OR order_number = $1::text LIMIT 1`,
+      `SELECT o.id, o.user_id, o.customer_email, o.order_number,
+              COALESCE(osm.status_name, o.status::text) AS status, o.status AS status_id,
+              o.shiprocket_awb_code, o.shiprocket_courier_name,
+              o.tracking_url, o.tracking_status, o.tracking_synced_at, o.created_at, o.packed_at, o.in_transit_at, o.delivered_at
+       FROM orders o
+       LEFT JOIN public.order_status_masters osm ON osm.id = o.status
+       WHERE o.id::text = $1::text OR o.order_number = $1::text
+       LIMIT 1`,
       [String(req.params.orderId)]
     );
     const order = rows[0];
@@ -296,7 +301,14 @@ export const trackShipment = async (req, res) => {
     }
 
     const [fresh, events, history, shipment] = await Promise.all([
-      db.query('SELECT status, tracking_status, in_transit_at, delivered_at FROM orders WHERE id = $1', [order.id]),
+      db.query(
+        `SELECT COALESCE(osm.status_name, o.status::text) AS status, o.status AS status_id,
+                o.tracking_status, o.in_transit_at, o.delivered_at
+         FROM orders o
+         LEFT JOIN public.order_status_masters osm ON osm.id = o.status
+         WHERE o.id = $1`,
+        [order.id]
+      ),
       db.query(
         `SELECT status_label AS status, activity, location, event_time AS date
          FROM tracking_events WHERE order_id = $1 ORDER BY event_time DESC NULLS LAST, id DESC`,
@@ -324,6 +336,7 @@ export const trackShipment = async (req, res) => {
         id: order.id,
         orderNumber: order.order_number,
         status: cur.status,
+        statusId: cur.status_id,
         awbCode: order.shiprocket_awb_code,
         courierName: order.shiprocket_courier_name,
         trackingUrl: order.tracking_url,

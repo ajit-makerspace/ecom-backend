@@ -1,4 +1,5 @@
 import db from '../config/db.js';
+import { resolveOrderStatusId } from '../services/orderStatusService.js';
 
 export async function seedDummyOrders() {
   console.log('📦 Starting Dummy Orders Seeding...');
@@ -102,6 +103,7 @@ export async function seedDummyOrders() {
         const orderNum = targetUserIds.length > 1 && userId !== targetUserIds[0] 
           ? `${tpl.orderNumber}-${userId.slice(0, 4)}` 
           : tpl.orderNumber;
+        const resolvedStatusId = await resolveOrderStatusId(tpl.status);
 
         const orderIns = await db.query(
           `INSERT INTO orders (
@@ -140,7 +142,7 @@ export async function seedDummyOrders() {
             0.00,
             0.00,
             tpl.totalAmount,
-            tpl.status,
+            resolvedStatusId,
             tpl.paymentStatus,
             'Online (Razorpay / UPI)',
             userId,
