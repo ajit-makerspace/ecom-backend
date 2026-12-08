@@ -1,5 +1,6 @@
 import shiprocketService from './shiprocketService.js';
 
+export const MAX_CART_ITEM_QUANTITY = 30;
 export const DEFAULT_SHIPPING_FEE = 50.0;
 const SHIPPING_CACHE_TTL_MS = 5 * 60 * 1000;
 const shippingRateCache = new Map();
@@ -65,7 +66,15 @@ export function normalizeOrderItems(rawItems) {
       throw new OrderPricingError(400, 'Each order item must have a positive integer quantity.');
     }
 
-    qtyByProductId.set(productId, (qtyByProductId.get(productId) || 0) + qty);
+    const nextQty = (qtyByProductId.get(productId) || 0) + qty;
+    if (nextQty > MAX_CART_ITEM_QUANTITY) {
+      throw new OrderPricingError(
+        400,
+        `Maximum ${MAX_CART_ITEM_QUANTITY} units allowed per product.`
+      );
+    }
+
+    qtyByProductId.set(productId, nextQty);
   }
 
   return Array.from(qtyByProductId.entries()).sort((a, b) => a[0] - b[0]);
