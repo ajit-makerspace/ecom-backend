@@ -11,6 +11,7 @@ export const INDIAN_STATES = [
 ];
 
 const NAME_RE = /^[\p{L}][\p{L}\p{M} .'-]{0,99}$/u;
+const EMAIL_RE = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
 const BUSINESS_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N}\p{M} .,&()'/-]{1,254}$/u;
 const GSTIN_RE = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
 const GSTIN_CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -24,6 +25,12 @@ export function normalizeIndianPhone(value) {
 }
 
 export const isValidIndianPhone = (value) => /^[6-9]\d{9}$/.test(normalizeIndianPhone(value));
+export const isValidEmail = (value) => {
+  const v = String(value ?? '').trim();
+  if (!v || v.length > 254 || v.includes('..') || !EMAIL_RE.test(v)) return false;
+  const tld = v.split('.').pop() || '';
+  return /^[a-zA-Z]{2,}$/.test(tld);
+};
 export const isValidPincode = (value) => /^[1-9]\d{5}$/.test(String(value ?? '').trim());
 export const isValidPersonName = (value) => NAME_RE.test(String(value ?? '').trim());
 export const isValidBusinessName = (value) => BUSINESS_NAME_RE.test(String(value ?? '').trim());

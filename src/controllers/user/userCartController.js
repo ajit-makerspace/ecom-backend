@@ -1,6 +1,7 @@
 import db from '../../config/db.js';
+import { MAX_CART_ITEM_QUANTITY } from '../../services/orderPricingService.js';
 
-export const MAX_CART_ITEM_QUANTITY = 10;
+export { MAX_CART_ITEM_QUANTITY };
 
 /**
  * Resolve or create active cart for logged-in user or guest visitor
