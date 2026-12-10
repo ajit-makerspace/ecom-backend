@@ -1,5 +1,11 @@
 
 import db from '../../config/db.js';
+import {
+  resolveStorefrontPagination,
+  buildStockFlags,
+  toStorefrontSummaryDto,
+  toStorefrontProductDto,
+} from '../../utils/storefrontDto.js';
 
 // Get Public Store Products for Customer Browsing
 // export const getStoreProducts = async (req, res) => {
@@ -241,7 +247,10 @@ function buildFilters(q, exclude = null) {
 export const getStoreProducts = async (req, res) => {
   try {
     const q = req.query;
-    const { sort = 'featured', limit = 100, offset = 0 } = q;
+    const { sort = 'featured', view } = q;
+    const { limit, offset } = resolveStorefrontPagination(q);
+    const includeFacets = q.includeFacets === '1' || q.includeFacets === 'true';
+    const includeTotal = includeFacets || q.includeTotal === '1' || q.includeTotal === 'true';
 
     // Keep the old 400 for a malformed legacy brandId
     if (q.brandId !== undefined && q.brandId !== '') {
@@ -255,27 +264,30 @@ export const getStoreProducts = async (req, res) => {
     const orderBy = SORTS[sort] || SORTS.featured;
 
     const add = (v) => (params.push(v), `$${params.length}`);
-    const limitP = add(parseInt(limit, 10) || 100);
-    const offsetP = add(parseInt(offset, 10) || 0);
+    const limitP = add(limit + 1);
+    const offsetP = add(offset);
+
+    const isSummary = view === 'summary';
+    const totalCountCol = includeTotal ? ', COUNT(*) OVER()::int AS "totalCount"' : '';
 
     const queryText = `
       SELECT
         p.id, p.name, p.slug, p.sku,
-        p.category_id AS "categoryId", c.name AS "categoryName", c.slug AS "categorySlug",
-        p.sub_category_id AS "subCategoryId", sc.name AS "subCategoryName",
-        p.module_id AS "moduleId", m.name AS "moduleName",
-        p.brand_id AS "brandId", bl.name AS brand, bl.logo_url AS "brandLogoUrl",
+        c.name AS "categoryName", c.slug AS "categorySlug",
+        sc.name AS "subCategoryName",
+        m.name AS "moduleName",
+        bl.name AS brand, bl.logo_url AS "brandLogoUrl",
         p.price, p.old_price AS "oldPrice", p.stock,
         COALESCE((SELECT ROUND(AVG(pr.rating), 1) FROM product_reviews pr WHERE pr.product_id = p.id AND pr.status = 1), 0.0) AS rating,
         COALESCE((SELECT COUNT(*)::int FROM product_reviews pr WHERE pr.product_id = p.id AND pr.status = 1), 0) AS "reviewsCount",
         p.is_featured AS "isFeatured", p.is_new AS "isNew", p.badge,
-        p.is_kit AS "isKit", p.specifications,
-        p.kit_discount_percentage AS "kitDiscountPercentage",
+        p.is_kit AS "isKit",
+        ${isSummary ? '' : `p.specifications, p.kit_discount_percentage AS "kitDiscountPercentage",
         (SELECT COUNT(*)::int FROM kit_items ki WHERE ki.kit_id = p.id) AS "componentsCount",
-        p.image_url AS "image", p.images AS "images",
-        COALESCE(p.returnable, 1)::int AS returnable,
-        p.description, p.created_at AS "createdAt",
-        COUNT(*) OVER()::int AS "totalCount"
+        p.description, p.images AS "images",`}
+        p.image_url AS "image",
+        COALESCE(p.returnable, 1)::int AS returnable
+        ${totalCountCol}
       ${FROM_SQL}
       ${filterSql}
       ORDER BY ${orderBy}
@@ -283,30 +295,18 @@ export const getStoreProducts = async (req, res) => {
     `;
 
     const { rows } = await db.query(queryText, params);
+    const hasMore = rows.length > limit;
+    const slicedRows = hasMore ? rows.slice(0, limit) : rows;
+    const mapper = isSummary ? toStorefrontSummaryDto : (row) => toStorefrontProductDto(row);
+    const products = slicedRows.map(mapper);
 
-    const products = rows.map((p) => ({
-      ...p,
-      price: parseFloat(p.price || 0),
-      oldPrice: p.oldPrice ? parseFloat(p.oldPrice) : null,
-      rating: parseFloat(p.rating || 0),
-      reviewsCount: parseInt(p.reviewsCount || 0, 10),
-      returnable: p.returnable !== undefined ? Number(p.returnable) : 1,
-      image: p.image || '/placeholder.jpg',
-      images: Array.isArray(p.images)
-        ? p.images
-        : typeof p.images === 'string'
-          ? JSON.parse(p.images)
-          : p.image ? [p.image] : [],
-      specifications:
-        typeof p.specifications === 'object' && p.specifications !== null ? p.specifications : {},
-    }));
-
-    const totalCount = rows.length > 0 && rows[0].totalCount ? parseInt(rows[0].totalCount, 10) : 0;
-
-    const response = { success: true, totalCount, count: products.length, products };
+    const response = { success: true, count: products.length, hasMore, products };
+    if (includeTotal) {
+      response.totalCount = rows.length > 0 && rows[0].totalCount ? parseInt(rows[0].totalCount, 10) : 0;
+    }
 
     // Optional facets: option counts ignore their own group, price ignores price
-    if (q.includeFacets === '1' || q.includeFacets === 'true') {
+    if (includeFacets) {
       const facet = (group, select, groupBy, notNull) => {
         const f = buildFilters(q, group);
         return db.query(
@@ -355,12 +355,11 @@ export const getStoreProductById = async (req, res) => {
         p.name,
         p.slug,
         p.sku,
-        p.category_id AS "categoryId",
+        p.category_id AS "internalCategoryId",
         c.name AS "categoryName",
         c.slug AS "categorySlug",
-        p.sub_category_id AS "subCategoryId",
         sc.name AS "subCategoryName",
-        p.brand_id AS "brandId",
+        m.name AS "moduleName",
         bl.name AS brand,
         bl.logo_url AS "brandLogoUrl",
         p.price,
@@ -378,11 +377,11 @@ export const getStoreProductById = async (req, res) => {
         p.images AS "images",
         COALESCE(p.returnable, 1)::int AS returnable,
         p.description,
-        p.weight,
-        p.created_at AS "createdAt"
+        p.weight
       FROM products p
       JOIN categories c ON p.category_id = c.id
       LEFT JOIN subcategories sc ON p.sub_category_id = sc.id
+      LEFT JOIN modules m ON p.module_id = m.id
       LEFT JOIN public.brand_logos bl ON p.brand_id = bl.id
       WHERE (p.id::text = $1 OR p.slug = $1) AND p.status = 1
       LIMIT 1`,
@@ -397,26 +396,10 @@ export const getStoreProductById = async (req, res) => {
     }
 
     const prod = rows[0];
+    const internalCategoryId = prod.internalCategoryId;
 
     const product = {
-      ...prod,
-      price: parseFloat(prod.price || 0),
-      oldPrice: prod.oldPrice ? parseFloat(prod.oldPrice) : null,
-      rating: parseFloat(prod.rating || 0),
-      reviewsCount: parseInt(prod.reviewsCount || 0, 10),
-      returnable: prod.returnable !== undefined ? Number(prod.returnable) : 1,
-      image: prod.image || '/placeholder.jpg',
-      images: Array.isArray(prod.images)
-        ? prod.images
-        : typeof prod.images === 'string'
-          ? JSON.parse(prod.images)
-          : prod.image
-            ? [prod.image]
-            : [],
-      specifications:
-        typeof prod.specifications === 'object' && prod.specifications !== null
-          ? prod.specifications
-          : {},
+      ...toStorefrontProductDto(prod),
       components: [],
       totalComponentPrice: 0,
       savings: 0,
@@ -434,7 +417,6 @@ export const getStoreProductById = async (req, res) => {
           p.name,
           p.slug,
           p.sku,
-          p.brand_id AS "brandId",
           bl.name AS brand,
           bl.logo_url AS "brandLogoUrl",
           p.price,
@@ -452,9 +434,19 @@ export const getStoreProductById = async (req, res) => {
       );
 
       const components = compRes.rows.map((c) => ({
-        ...c,
+        quantity: c.quantity,
+        sortOrder: c.sortOrder,
+        id: c.id,
+        name: c.name,
+        slug: c.slug,
+        sku: c.sku,
+        brand: c.brand ?? null,
+        brandLogoUrl: c.brandLogoUrl ?? null,
         price: parseFloat(c.price || 0),
         oldPrice: c.oldPrice ? parseFloat(c.oldPrice) : null,
+        image: c.image || '/placeholder.jpg',
+        description: c.description ?? '',
+        ...buildStockFlags(c.stock),
         specifications:
           typeof c.specifications === 'object' && c.specifications !== null
             ? c.specifications
@@ -485,7 +477,6 @@ export const getStoreProductById = async (req, res) => {
           p.name,
           p.slug,
           p.sku,
-          p.brand_id AS "brandId",
           bl.name AS brand,
           bl.logo_url AS "brandLogoUrl",
           p.price,
@@ -518,11 +509,11 @@ export const getStoreProductById = async (req, res) => {
         p.name,
         p.slug,
         p.sku,
-        p.brand_id AS "brandId",
         bl.name AS brand,
         bl.logo_url AS "brandLogoUrl",
         p.price,
         p.old_price AS "oldPrice",
+        p.stock,
         COALESCE((SELECT ROUND(AVG(pr.rating), 1) FROM product_reviews pr WHERE pr.product_id = p.id AND pr.status = 1), 0.0) AS rating,
         COALESCE((SELECT COUNT(*)::int FROM product_reviews pr WHERE pr.product_id = p.id AND pr.status = 1), 0) AS "reviewsCount",
         p.image_url AS "image",
@@ -534,16 +525,25 @@ export const getStoreProductById = async (req, res) => {
        LEFT JOIN public.brand_logos bl ON p.brand_id = bl.id
        WHERE p.category_id = $1 AND p.id != $2 AND p.status = 1
        LIMIT 4`,
-      [product.categoryId, product.id]
+      [internalCategoryId, product.id]
     );
 
     const relatedProducts = relRes.rows.map((r) => ({
-      ...r,
+      id: r.id,
+      name: r.name,
+      slug: r.slug,
+      sku: r.sku,
+      brand: r.brand ?? null,
+      brandLogoUrl: r.brandLogoUrl ?? null,
       price: parseFloat(r.price || 0),
       oldPrice: r.oldPrice ? parseFloat(r.oldPrice) : null,
+      ...buildStockFlags(r.stock),
       rating: parseFloat(r.rating || 0),
       reviewsCount: parseInt(r.reviewsCount || 0, 10),
       image: r.image || '/placeholder.jpg',
+      isKit: Boolean(r.isKit),
+      categoryName: r.categoryName,
+      categorySlug: r.categorySlug,
     }));
 
     return res.json({
@@ -563,18 +563,17 @@ export const getStoreProductById = async (req, res) => {
 // Get All Maker Kits with Component Breakdown & Savings
 export const getStoreKits = async (req, res) => {
   try {
-    const { rows } = await db.query(`
+    const { limit, offset } = resolveStorefrontPagination(req.query, 24);
+    const { rows } = await db.query(
+      `
       SELECT 
         p.id,
         p.name,
         p.slug,
         p.sku,
-        p.module_id AS "moduleId",
-m.name AS "moduleName",
-        p.category_id AS "categoryId",
+        m.name AS "moduleName",
         c.name AS "categoryName",
         c.slug AS "categorySlug",
-        p.brand_id AS "brandId",
         bl.name AS brand,
         bl.logo_url AS "brandLogoUrl",
         p.price,
@@ -587,14 +586,12 @@ m.name AS "moduleName",
         p.image_url AS "image",
         p.description,
         p.specifications,
-        p.created_at AS "createdAt",
         (
           SELECT json_agg(
             json_build_object(
               'id', cp.id,
               'name', cp.name,
               'sku', cp.sku,
-              'brandId', cp.brand_id,
               'brand', cbl.name,
               'brandLogoUrl', cbl.logo_url,
               'price', cp.price::numeric,
@@ -614,7 +611,10 @@ m.name AS "moduleName",
       LEFT JOIN public.brand_logos bl ON p.brand_id = bl.id
       WHERE p.is_kit = true AND p.status = 1
       ORDER BY p.is_featured DESC, p.sort_order ASC, p.id DESC
-    `);
+      LIMIT $1 OFFSET $2
+    `,
+      [limit, offset]
+    );
 
     const kits = rows.map((k) => {
       const components = (k.components || []).map((comp) => ({
@@ -636,16 +636,7 @@ m.name AS "moduleName",
           : 0;
 
       return {
-        ...k,
-        price: kitPrice,
-        oldPrice: k.oldPrice ? parseFloat(k.oldPrice) : null,
-        rating: parseFloat(k.rating || 0),
-        reviewsCount: parseInt(k.reviewsCount || 0, 10),
-        image: k.image || '/placeholder.jpg',
-        specifications:
-          typeof k.specifications === 'object' && k.specifications !== null
-            ? k.specifications
-            : {},
+        ...toStorefrontProductDto(k),
         components,
         componentsCount: components.length,
         totalComponentPrice: parseFloat(totalComponentPrice.toFixed(2)),
@@ -676,10 +667,8 @@ export const getStoreCategories = async (req, res) => {
         c.id,
         c.name,
         c.slug,
-        c.code,
         c.description,
-        c.image_url AS image,
-        (SELECT COUNT(*)::int FROM products p WHERE p.category_id = c.id AND p.status = 1) AS "productCount"
+        c.image_url AS image
       FROM categories c
       WHERE c.status = 1
        AND EXISTS (

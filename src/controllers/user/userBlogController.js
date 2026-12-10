@@ -12,21 +12,24 @@ const generateBlogSlug = (mainHeading, id) => {
 
 // Same shape as the admin controller, so the storefront pages can reuse
 // the same field names (mainHeading, subHeading, description, ...).
-const formatBlog = (row) => ({
-  id: String(row.id),
-  slug: generateBlogSlug(row.main_heading, row.id),
-  mainHeading: row.main_heading,
-  subHeading: row.sub_heading,
-  lastUpdate: row.last_update,
-  readingTime: row.reading_time,
-  description: row.description,
-  imageUrl: row.image_url,
-  // `sections` is a jsonb column: pg already returns it parsed.
-  sections: Array.isArray(row.sections) ? row.sections : [],
-  isActive: row.is_active,
-  createdAt: row.created_at,
-  updatedAt: row.updated_at,
-});
+const formatBlog = (row, { includeSections = true } = {}) => {
+  const dto = {
+    id: String(row.id),
+    slug: generateBlogSlug(row.main_heading, row.id),
+    mainHeading: row.main_heading,
+    subHeading: row.sub_heading,
+    lastUpdate: row.last_update,
+    readingTime: row.reading_time,
+    description: row.description,
+    imageUrl: row.image_url,
+    isActive: row.is_active,
+  };
+  if (includeSections) {
+    // `sections` is a jsonb column: pg already returns it parsed.
+    dto.sections = Array.isArray(row.sections) ? row.sections : [];
+  }
+  return dto;
+};
 
 const BLOG_COLUMNS = `
   id,
@@ -58,7 +61,7 @@ export const getUserBlogs = async (req, res, next) => {
     return res.status(200).json({
       success: true,
       count: result.rows.length,
-      data: result.rows.map(formatBlog),
+      data: result.rows.map((row) => formatBlog(row, { includeSections: false })),
     });
   } catch (error) {
     next(error);

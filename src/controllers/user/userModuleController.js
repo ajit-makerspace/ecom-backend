@@ -1,4 +1,5 @@
 import db from '../../config/db.js';
+import { resolveStorefrontPagination, toStorefrontProductDto } from '../../utils/storefrontDto.js';
 
 
 // export const getProductsAsPerModule = async (req, res) => {
@@ -234,15 +235,31 @@ export const getProductsAsPerModule = async (req, res) => {
       });
     }
 
-    const limit = Math.min(Number(req.query.limit) || 8, 50);
+    const { limit } = resolveStorefrontPagination(req.query, 8);
 
     let productsQuery = `
-      SELECT p.*
+      SELECT
+        p.id, p.name, p.slug, p.sku,
+        c.name AS "categoryName", c.slug AS "categorySlug",
+        sc.name AS "subCategoryName",
+        m.name AS "moduleName",
+        bl.name AS brand, bl.logo_url AS "brandLogoUrl",
+        p.price, p.old_price AS "oldPrice", p.stock,
+        COALESCE((SELECT ROUND(AVG(pr.rating), 1) FROM product_reviews pr WHERE pr.product_id = p.id AND pr.status = 1), 0.0) AS rating,
+        COALESCE((SELECT COUNT(*)::int FROM product_reviews pr WHERE pr.product_id = p.id AND pr.status = 1), 0) AS "reviewsCount",
+        p.is_featured AS "isFeatured", p.is_new AS "isNew", p.badge,
+        p.is_kit AS "isKit", p.specifications,
+        p.kit_discount_percentage AS "kitDiscountPercentage",
+        p.image_url AS "image", p.images AS "images",
+        COALESCE(p.returnable, 1)::int AS returnable,
+        p.description
       FROM products p
+      LEFT JOIN categories c ON p.category_id = c.id
+      LEFT JOIN subcategories sc ON p.sub_category_id = sc.id
+      LEFT JOIN modules m ON p.module_id = m.id
+      LEFT JOIN public.brand_logos bl ON p.brand_id = bl.id
       WHERE p.module_id = $1
           AND p.status = 1
-
-
     `;
 
     const params = [Number(moduleId)];
@@ -262,11 +279,12 @@ export const getProductsAsPerModule = async (req, res) => {
     params.push(limit);
 
     const productsRes = await db.query(productsQuery, params);
+    const products = productsRes.rows.map((row) => toStorefrontProductDto(row));
 
     return res.json({
       success: true,
       moduleId: Number(moduleId),
-      products: productsRes.rows,
+      products,
     });
   } catch (err) {
     console.error("getProductsAsPerModule error:", err);
