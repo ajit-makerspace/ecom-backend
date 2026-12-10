@@ -1,5 +1,6 @@
 import db from '../../config/db.js';
 import { MAX_CART_ITEM_QUANTITY } from '../../services/orderPricingService.js';
+import { buildStockFlags, sanitizeImageList } from '../../utils/storefrontDto.js';
 
 export { MAX_CART_ITEM_QUANTITY };
 
@@ -137,15 +138,8 @@ export const fetchCartWithProducts = async (cartId) => {
   );
 
   const items = rows.map((r) => {
-    let imagesArr = [];
-    if (Array.isArray(r.images)) {
-      imagesArr = r.images;
-    } else if (typeof r.images === 'string') {
-      try { imagesArr = JSON.parse(r.images); } catch (e) { imagesArr = []; }
-    }
-    if (imagesArr.length === 0 && r.image) {
-      imagesArr = [r.image];
-    }
+    const imagesArr = sanitizeImageList(r.images, r.image);
+    const stockFlags = buildStockFlags(r.stock);
 
     return {
       cartItemId: r.cartItemId,
@@ -158,7 +152,7 @@ export const fetchCartWithProducts = async (cartId) => {
         sku: r.sku,
         price: parseFloat(r.price || 0),
         oldPrice: r.oldPrice ? parseFloat(r.oldPrice) : null,
-        stock: r.stock,
+        ...stockFlags,
         rating: parseFloat(r.rating || 0),
         reviewsCount: parseInt(r.reviewsCount || 0, 10),
         brand: r.brand,

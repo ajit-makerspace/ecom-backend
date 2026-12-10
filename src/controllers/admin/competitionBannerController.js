@@ -85,6 +85,17 @@ const formatBanner = (banner) => ({
   isActive: banner.status === 1,
   status: banner.status === 1 ? 'Active' : 'Inactive',
 });
+
+const formatPublicBanner = (banner) => ({
+  id: banner.id,
+  title: banner.title,
+  description: banner.description,
+  ctaText: banner.ctaText,
+  ctaLink: banner.ctaLink,
+  mediaType: banner.mediaType,
+  imageUrl: banner.imageUrl,
+  videoUrl: banner.videoUrl,
+});
 const validateCompetitionDates = (competitionDate, registrationStartDate) => {
   const competition = normalizeDate(competitionDate);
   const registration = normalizeDate(registrationStartDate);
@@ -598,7 +609,7 @@ export const getActiveCompetitionBanner = async (req, res) => {
 
     return res.json({
       success: true,
-      banner: rows[0] ? formatBanner(rows[0]) : null,
+      banner: rows[0] ? formatPublicBanner(rows[0]) : null,
     });
   } catch (err) {
     console.error('Get Active Competition Banner Error:', err);
@@ -655,6 +666,22 @@ const formatCompetition = (row) => ({
   isActive: row.is_active,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
+});
+
+const formatPublicCompetition = (row) => ({
+  id: String(row.id),
+  title: row.title,
+  slug: row.slug,
+  competitionDate: row.competition_date,
+  registrationStartDate: row.registration_start_date,
+  topic: row.topic,
+  advisorOrganizer: row.advisor_organizer,
+  competitionUrl: row.competition_url,
+  overview: row.overview,
+  objective: row.objective,
+  participants: row.participants,
+  imageUrl: row.image_url,
+  isActive: Boolean(row.is_active),
 });
 
 const competitionColumns = `
@@ -822,6 +849,60 @@ export const getCompetitions = async (req, res, next) => {
     return res.status(200).json({
       success: true,
       data: result.rows.map(formatCompetition),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getPublicCompetitions = async (req, res, next) => {
+  try {
+    const parsedLimit = parseInt(req.query?.limit, 10);
+    const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 24) : 24;
+
+    const result = await db.query(
+      `
+      SELECT ${competitionColumns}
+      FROM competitions
+      WHERE is_active = TRUE
+      ORDER BY created_at DESC, id DESC
+      LIMIT $1
+    `,
+      [limit]
+    );
+
+    return res.status(200).json({
+      success: true,
+      data: result.rows.map(formatPublicCompetition),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getPublicCompetitionById = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const isNumericId = /^\d+$/.test(id);
+
+    const result = await db.query(
+      `SELECT ${competitionColumns}
+       FROM competitions
+       WHERE ${isNumericId ? 'id' : 'slug'} = $1
+         AND is_active = TRUE`,
+      [id]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Competition not found.',
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: formatPublicCompetition(result.rows[0]),
     });
   } catch (error) {
     next(error);
