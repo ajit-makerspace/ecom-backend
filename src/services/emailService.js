@@ -35,8 +35,165 @@ const transporter = nodemailer.createTransport({
   socketTimeout: 8000,
 });
 
-const SENDER_EMAIL = process.env.SMTP_FROM || 'makerspaceshop.com';
+const SENDER_EMAIL = process.env.SMTP_FROM || 'no-reply@localhost';
 const SENDER_NAME = process.env.SMTP_FROM_NAME || 'Makerspace Shop';
+
+function isLocalHostname(hostname = '') {
+  return (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    /^192\.168\.\d+\.\d+$/.test(hostname)
+  );
+}
+
+function getConfiguredEnvUrls() {
+  const productionUrl = String(
+    process.env.production_url || process.env.PRODUCTION_URL || ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+
+  const testUrl = String(
+    process.env.test_url || process.env.TEST_URL || ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+
+  const devRaw = String(
+    process.env.dev_url ||
+      process.env.DEV_URL ||
+      process.env.FRONTEND_URL ||
+      ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+
+  const devAdminUrl = devRaw
+    ? devRaw.includes('/admin')
+      ? devRaw
+      : `${devRaw}/makerspace/admin`
+    : 'http://localhost:3000/makerspace/admin';
+
+  return { productionUrl, testUrl, devAdminUrl };
+}
+
+function extractOrigin(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  try {
+    return new URL(rawUrl.trim()).origin;
+  } catch {
+    return null;
+  }
+}
+
+function buildAllowedOriginsMap() {
+  const { productionUrl, testUrl, devAdminUrl } = getConfiguredEnvUrls();
+  const entries = [
+    { origin: extractOrigin(testUrl), url: testUrl, kind: 'test' },
+    { origin: extractOrigin(productionUrl), url: productionUrl, kind: 'prod' },
+    { origin: extractOrigin(devAdminUrl), url: devAdminUrl, kind: 'dev' },
+    { origin: extractOrigin(process.env.FRONTEND_URL), url: devAdminUrl, kind: 'dev' },
+  ];
+
+  const allowed = [];
+  for (const item of entries) {
+    if (!item.origin) continue;
+    allowed.push(item);
+    try {
+      const u = new URL(item.origin);
+      const host = u.hostname.toLowerCase();
+      if (host.startsWith('www.')) {
+        allowed.push({ ...item, origin: `${u.protocol}//${host.slice(4)}${u.port ? `:${u.port}` : ''}` });
+      } else if (!isLocalHostname(host)) {
+        allowed.push({ ...item, origin: `${u.protocol}//www.${host}${u.port ? `:${u.port}` : ''}` });
+      }
+    } catch {}
+  }
+  return allowed;
+}
+
+function parseTrustedFrontendOrigin(rawValue) {
+  if (!rawValue || typeof rawValue !== 'string') return null;
+  try {
+    const parsed = new URL(rawValue.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+
+    const allowed = buildAllowedOriginsMap();
+    if (allowed.some((entry) => entry.origin === parsed.origin)) {
+      return parsed.origin;
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    if (isLocalHostname(host)) {
+      if (parsed.port === String(process.env.PORT || 3005)) return null;
+      return `${parsed.protocol}//${parsed.host}`;
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function extractRequestFrontendOrigin(req) {
+  if (!req || !req.headers) return null;
+  const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+  const candidates = [
+    req.headers.origin,
+    req.headers.referer,
+    forwardedHost ? `${forwardedProto}://${forwardedHost}` : null,
+  ];
+
+  for (const candidate of candidates) {
+    const trusted = parseTrustedFrontendOrigin(candidate);
+    if (trusted) return trusted;
+  }
+  return null;
+}
+
+/**
+ * Resolve the Admin Portal URL strictly from `.env` (`production_url`, `test_url`, `dev_url`).
+ */
+export function resolveAdminPortalUrl(req = null) {
+  const { productionUrl, testUrl, devAdminUrl } = getConfiguredEnvUrls();
+  const allowed = buildAllowedOriginsMap();
+  const requestOrigin = extractRequestFrontendOrigin(req);
+
+  if (requestOrigin) {
+    const matched = allowed.find((entry) => entry.origin === requestOrigin && entry.url);
+    if (matched) return matched.url;
+    if (process.env.dev_url || process.env.DEV_URL) return devAdminUrl;
+    return `${requestOrigin}/makerspace/admin`;
+  }
+
+  const envName = (process.env.APP_ENV || process.env.NODE_ENV || 'development')
+    .toLowerCase()
+    .trim();
+  if ((envName === 'production' || envName === 'prod') && productionUrl) return productionUrl;
+  if ((envName === 'test' || envName === 'testing' || envName === 'staging') && testUrl) return testUrl;
+  return devAdminUrl;
+}
+
+/**
+ * Resolve the clean storefront origin from `.env` for customer email links (`/user/orders`, etc.).
+ */
+export function resolveFrontendBaseUrl(req = null) {
+  const { productionUrl, testUrl, devAdminUrl } = getConfiguredEnvUrls();
+  const requestOrigin = extractRequestFrontendOrigin(req);
+  if (requestOrigin) return requestOrigin;
+
+  const envName = (process.env.APP_ENV || process.env.NODE_ENV || 'development')
+    .toLowerCase()
+    .trim();
+  if ((envName === 'production' || envName === 'prod') && productionUrl) {
+    return extractOrigin(productionUrl) || 'http://localhost:3000';
+  }
+  if ((envName === 'test' || envName === 'testing' || envName === 'staging') && testUrl) {
+    return extractOrigin(testUrl) || 'http://localhost:3000';
+  }
+  return extractOrigin(devAdminUrl) || 'http://localhost:3000';
+}
 
 /**
  * Generate standard HTML template layout
@@ -292,7 +449,7 @@ The Makerspace Shop Team
  * Escape HTML special characters
  */
 function escapeHtml(value = "") {
-  return String(value).replace(/[&<>"']/g, (char) => {
+  return String(value ?? "").replace(/[&<>"']/g, (char) => {
     const entities = {
       "&": "&amp;",
       "<": "&lt;",
@@ -331,7 +488,7 @@ export async function sendWelcomeEmail({ email, firstName = 'Maker' }) {
     </div>
 
     <div style="text-align: center; margin: 28px 0;">
-      <a href="http://test.makerspaceshop.com" style="display: inline-block; background: #002740; color: #ffffff; padding: 12px 28px; border-radius: 8px; font-size: 13px; font-weight: 700; text-decoration: none;">
+      <a href="${resolveFrontendBaseUrl()}" style="display: inline-block; background: #002740; color: #ffffff; padding: 12px 28px; border-radius: 8px; font-size: 13px; font-weight: 700; text-decoration: none;">
         Start Exploring Products &rarr;
       </a>
     </div>
@@ -523,7 +680,7 @@ export async function sendOrderConfirmationEmail({
 
     <!-- Call to action button -->
     <div style="text-align: center; margin: 32px 0 20px 0;">
-      <a href="${process.env.FRONTEND_URL || 'http://localhost:3000'}/user/orders" style="display: inline-block; background: #002740; color: #ffffff; padding: 14px 32px; border-radius: 10px; font-size: 13px; font-weight: 800; text-decoration: none; box-shadow: 0 4px 12px rgba(0, 39, 64, 0.2);">
+      <a href="${resolveFrontendBaseUrl()}/user/orders" style="display: inline-block; background: #002740; color: #ffffff; padding: 14px 32px; border-radius: 10px; font-size: 13px; font-weight: 800; text-decoration: none; box-shadow: 0 4px 12px rgba(0, 39, 64, 0.2);">
         View & Track Your Order &rarr;
       </a>
     </div>
@@ -545,7 +702,7 @@ export async function sendOrderConfirmationEmail({
     to: email,
     subject,
     html,
-    text: `Thank you for your order #${orderNumber}! Total: ${formatINR(totalAmount)}. Track your order at ${process.env.FRONTEND_URL || 'http://localhost:3000'}/user/orders.`,
+    text: `Thank you for your order #${orderNumber}! Total: ${formatINR(totalAmount)}. Track your order at ${resolveFrontendBaseUrl()}/user/orders.`,
     attachments: getStandardAttachments(),
   };
 
@@ -658,7 +815,7 @@ export async function sendOrderDeliveredEmail({
     supportPhone || process.env.SUPPORT_PHONE || '+91 98765 43210';
   const finalWorkingHours =
     workingDaysHours || process.env.SUPPORT_HOURS || 'Mon - Sat, 9:00 AM - 6:00 PM IST';
-  const frontendBase = process.env.FRONTEND_URL || 'http://localhost:3000';
+  const frontendBase = resolveFrontendBaseUrl();
   const finalPolicyLink =
     returnPolicyUrl || `${frontendBase}/policies/return-exchange`;
   const finalFeedbackLink =
@@ -1243,7 +1400,7 @@ export async function sendOrderStatusUpdateEmail(params) {
 
     <!-- CTA Button -->
     <div style="text-align: center; margin: 32px 0 20px 0;">
-      <a href="${process.env.FRONTEND_URL || 'http://localhost:3000'}/user/orders" style="display: inline-block; background: #002740; color: #ffffff; padding: 14px 32px; border-radius: 10px; font-size: 13px; font-weight: 800; text-decoration: none; box-shadow: 0 4px 12px rgba(0, 39, 64, 0.2);">
+      <a href="${resolveFrontendBaseUrl()}/user/orders" style="display: inline-block; background: #002740; color: #ffffff; padding: 14px 32px; border-radius: 10px; font-size: 13px; font-weight: 800; text-decoration: none; box-shadow: 0 4px 12px rgba(0, 39, 64, 0.2);">
         Track & View Order Details &rarr;
       </a>
     </div>
@@ -1265,7 +1422,7 @@ export async function sendOrderStatusUpdateEmail(params) {
     to: email,
     subject,
     html,
-    text: `Order #${orderNumber} status is now: ${newStatus}. View tracking at ${process.env.FRONTEND_URL || 'http://localhost:3000'}/user/orders.`,
+    text: `Order #${orderNumber} status is now: ${newStatus}. View tracking at ${resolveFrontendBaseUrl()}/user/orders.`,
     attachments: getStandardAttachments(),
   };
 
@@ -1283,13 +1440,18 @@ export async function sendAdminCredentialsEmail({
   roleName = 'ADMIN',
   loginUrl,
 }) {
-  const portalUrl = loginUrl || `${process.env.FRONTEND_URL || 'http://localhost:3000'}/makerspace/admin`;
+  const portalUrl = loginUrl || resolveAdminPortalUrl();
+  const safePortalUrl = escapeHtml(portalUrl);
+  const safeFirstName = escapeHtml(firstName);
+  const safeEmail = escapeHtml(email);
+  const safePassword = escapeHtml(password);
+  const safeRoleName = escapeHtml(roleName);
   const subject = `Administrator Portal Access: Credentials - Makerspace Masters`;
   const previewText = `Login credentials for your Makerspace Masters administrator account.`;
 
   const bodyContent = `
     <h2 style="font-size: 18px; font-weight: 800; color: #002740; margin-top: 0; margin-bottom: 8px;">
-      Hello ${firstName},
+      Hello ${safeFirstName},
     </h2>
     <p style="font-size: 13px; color: #475569; margin: 0 0 16px 0; line-height: 1.6;">
       An administrator account has been set up for you on the <strong>Makerspace Masters</strong> management portal. Your login credentials and access details are provided below:
@@ -1301,27 +1463,27 @@ export async function sendAdminCredentialsEmail({
         <tr>
           <td style="padding: 8px 0; color: #64748b; font-weight: 600; width: 38%;">Portal URL:</td>
           <td style="padding: 8px 0; color: #002740; font-weight: 700;">
-            <a href="${portalUrl}" style="color: #0071e3; text-decoration: none;">${portalUrl}</a>
+            <a href="${safePortalUrl}" style="color: #0071e3; text-decoration: none;">${safePortalUrl}</a>
           </td>
         </tr>
         <tr>
           <td style="padding: 8px 0; color: #64748b; font-weight: 600;">Login ID (Email):</td>
           <td style="padding: 8px 0; color: #002740; font-weight: 700; font-family: monospace; font-size: 14px;">
-            ${email}
+            ${safeEmail}
           </td>
         </tr>
         <tr>
           <td style="padding: 8px 0; color: #64748b; font-weight: 600;">Password:</td>
           <td style="padding: 8px 0;">
             <span style="display: inline-block; background: #e0e7ff; color: #3730a3; font-family: 'Courier New', Courier, monospace; font-size: 15px; font-weight: 800; letter-spacing: 1px; padding: 4px 10px; border-radius: 6px; border: 1px solid #c7d2fe;">
-              ${password}
+              ${safePassword}
             </span>
           </td>
         </tr>
         <tr>
           <td style="padding: 8px 0; color: #64748b; font-weight: 600;">Assigned Role:</td>
           <td style="padding: 8px 0; color: #002740; font-weight: 700;">
-            ${roleName}
+            ${safeRoleName}
           </td>
         </tr>
       </table>
@@ -1334,7 +1496,7 @@ export async function sendAdminCredentialsEmail({
 
     <!-- CTA Button -->
     <div style="text-align: center; margin: 28px 0 20px 0;">
-      <a href="${portalUrl}" style="display: inline-block; background: #002740; color: #ffffff; padding: 14px 32px; border-radius: 10px; font-size: 13px; font-weight: 800; text-decoration: none; box-shadow: 0 4px 12px rgba(0, 39, 64, 0.2);">
+      <a href="${safePortalUrl}" style="display: inline-block; background: #002740; color: #ffffff; padding: 14px 32px; border-radius: 10px; font-size: 13px; font-weight: 800; text-decoration: none; box-shadow: 0 4px 12px rgba(0, 39, 64, 0.2);">
         Sign In to Admin Portal &rarr;
       </a>
     </div>
