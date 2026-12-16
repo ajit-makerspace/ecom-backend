@@ -1,5 +1,6 @@
 
 import db from '../../config/db.js';
+import { getPublicHomeFeatureSections } from '../../services/featureMasterService.js';
 import {
   resolveStorefrontPagination,
   buildStockFlags,
@@ -887,6 +888,24 @@ export const getStoreContactInfo = async (req, res) => {
         formattedAddress: 'B66, B Block, Sector 65, Noida, Uttar Pradesh, 201309',
         phone: '1800 120 5900',
       },
+    });
+  }
+};
+
+// Public Storefront Home Feature Sections (driven by Admin Masters)
+export const getHomeFeatureSections = async (_req, res) => {
+  try {
+    const result = await getPublicHomeFeatureSections();
+    return res.json({
+      success: true,
+      ...result,
+    });
+  } catch (err) {
+    console.error('Failed to load home feature sections:', err);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to load home feature sections.',
+      sections: {},
     });
   }
 };

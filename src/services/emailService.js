@@ -118,13 +118,22 @@ function parseTrustedFrontendOrigin(rawValue) {
     const parsed = new URL(rawValue.trim());
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
 
+    const parsedHost = parsed.hostname.toLowerCase();
     const allowed = buildAllowedOriginsMap();
-    if (allowed.some((entry) => entry.origin === parsed.origin)) {
-      return parsed.origin;
+    const exactOrHostMatch = allowed.find((entry) => {
+      if (entry.origin === parsed.origin) return true;
+      try {
+        const entryHost = new URL(entry.origin).hostname.toLowerCase();
+        return !isLocalHostname(entryHost) && entryHost === parsedHost;
+      } catch {
+        return false;
+      }
+    });
+    if (exactOrHostMatch) {
+      return exactOrHostMatch.origin;
     }
 
-    const host = parsed.hostname.toLowerCase();
-    if (isLocalHostname(host)) {
+    if (isLocalHostname(parsedHost)) {
       if (parsed.port === String(process.env.PORT || 3005)) return null;
       return `${parsed.protocol}//${parsed.host}`;
     }

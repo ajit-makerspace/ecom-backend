@@ -11,6 +11,12 @@ import {
   toggleWhatsappMasterStatus,
   deleteWhatsappMaster,
 } from '../../controllers/admin/adminMastersController.js';
+import {
+  getFeatureMasters,
+  previewFeatureMaster,
+  upsertFeatureMaster,
+  deleteFeatureMaster,
+} from '../../controllers/admin/adminFeatureMasterController.js';
 import { authenticateToken, requireAdmin } from '../../middleware/auth.js';
 
 const router = express.Router();
@@ -28,5 +34,11 @@ router.post('/whatsapp-masters', authenticateToken, requireAdmin, createWhatsapp
 router.put('/whatsapp-masters/:id', authenticateToken, requireAdmin, updateWhatsappMaster);
 router.patch('/whatsapp-masters/:id/status', authenticateToken, requireAdmin, toggleWhatsappMasterStatus);
 router.delete('/whatsapp-masters/:id', authenticateToken, requireAdmin, deleteWhatsappMaster);
+
+// Storefront Feature Masters (public.feature_section_masters)
+router.get('/feature-masters', authenticateToken, requireAdmin, getFeatureMasters);
+router.post('/feature-masters/preview', authenticateToken, requireAdmin, previewFeatureMaster);
+router.put('/feature-masters/:sectionKey', authenticateToken, requireAdmin, upsertFeatureMaster);
+router.delete('/feature-masters/:sectionKey', authenticateToken, requireAdmin, deleteFeatureMaster);
 
 export default router;
