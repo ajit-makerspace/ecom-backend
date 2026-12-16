@@ -96,6 +96,8 @@ export const upsertFeatureMaster = async (req, res) => {
         section_key,
         rule_name,
         category_id,
+        featured_product_id,
+        offer_ends_at,
         min_price,
         max_price,
         max_items,
@@ -106,10 +108,12 @@ export const upsertFeatureMaster = async (req, res) => {
         created_by,
         updated_by
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)
       ON CONFLICT (section_key) DO UPDATE SET
         rule_name = EXCLUDED.rule_name,
         category_id = EXCLUDED.category_id,
+        featured_product_id = EXCLUDED.featured_product_id,
+        offer_ends_at = EXCLUDED.offer_ends_at,
         min_price = EXCLUDED.min_price,
         max_price = EXCLUDED.max_price,
         max_items = EXCLUDED.max_items,
@@ -125,6 +129,8 @@ export const upsertFeatureMaster = async (req, res) => {
         data.sectionKey,
         data.ruleName,
         data.categoryId,
+        data.featuredProductId,
+        data.offerEndsAt,
         data.minPrice,
         data.maxPrice,
         data.maxItems,
