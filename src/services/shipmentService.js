@@ -9,6 +9,7 @@ import {
   lockOrder,
   recordHistory,
 } from './orderLifecycleService.js';
+import { normalizeOrderStatusFields } from './orderStatusService.js';
 
 /**
  * Shiprocket shipment workflow for packed orders.
@@ -292,7 +293,10 @@ async function saveAwb(orderId, shipmentId, { awbCode, courierName, courierId, a
   );
   await queryable.query(
     `INSERT INTO order_status_history (order_id, event, from_status, to_status, actor_type, actor_id, actor_name, metadata)
-     SELECT id, 'AWB_ASSIGNED', status, status, $2, $3, $4, $5 FROM orders WHERE id = $1`,
+     SELECT o.id, 'AWB_ASSIGNED', COALESCE(osm.status_name, o.status::text), COALESCE(osm.status_name, o.status::text), $2, $3, $4, $5
+     FROM orders o
+     LEFT JOIN public.order_status_masters osm ON osm.id = o.status
+     WHERE o.id = $1`,
     [orderId, actor.type, actor.id || null, actor.name || null, JSON.stringify({ awb: awbCode, courier: courierName })]
   );
 }
@@ -364,8 +368,14 @@ export async function assignAwb({ orderId, actor, courierId = null }) {
 /** Asks Shiprocket to schedule courier pickup. */
 export async function requestPickup({ orderId, actor }) {
   await ensureLogisticsSchema();
-  const { rows } = await db.query('SELECT * FROM orders WHERE id = $1', [orderId]);
-  const order = rows[0];
+  const { rows } = await db.query(
+    `SELECT o.*, COALESCE(osm.status_name, o.status::text) AS status_name, o.status AS status_id
+     FROM orders o
+     LEFT JOIN public.order_status_masters osm ON osm.id = o.status
+     WHERE o.id = $1`,
+    [orderId]
+  );
+  const order = normalizeOrderStatusFields(rows[0]);
   if (!order) throw new LifecycleError(404, 'Order not found.', 'ORDER_NOT_FOUND');
   assertLogisticsActor(actor, order);
   const shipment = await liveShipment(db, order.id);
@@ -458,8 +468,14 @@ export async function cancelShipment({ orderId, actor, note }) {
 /** Generates (or returns) the courier label PDF URL for the live shipment. */
 export async function generateLabel({ orderId, actor }) {
   await ensureLogisticsSchema();
-  const { rows } = await db.query('SELECT * FROM orders WHERE id = $1', [orderId]);
-  const order = rows[0];
+  const { rows } = await db.query(
+    `SELECT o.*, COALESCE(osm.status_name, o.status::text) AS status_name, o.status AS status_id
+     FROM orders o
+     LEFT JOIN public.order_status_masters osm ON osm.id = o.status
+     WHERE o.id = $1`,
+    [orderId]
+  );
+  const order = normalizeOrderStatusFields(rows[0]);
   if (!order) throw new LifecycleError(404, 'Order not found.', 'ORDER_NOT_FOUND');
   assertLogisticsActor(actor, order);
   const shipment = await liveShipment(db, order.id);

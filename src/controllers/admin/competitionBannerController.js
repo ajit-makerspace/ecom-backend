@@ -1,4 +1,5 @@
 
+import crypto from 'crypto';
 import db from '../../config/db.js';
 
 const VIDEO_EXT = /\.(mp4|webm|ogg|mov|m4v)(\?.*)?$/i;
@@ -85,28 +86,44 @@ const formatBanner = (banner) => ({
   isActive: banner.status === 1,
   status: banner.status === 1 ? 'Active' : 'Inactive',
 });
-const validateCompetitionDates = (competitionDate, registrationStartDate) => {
+
+const formatPublicBanner = (banner) => ({
+  id: banner.id,
+  title: banner.title,
+  description: banner.description,
+  ctaText: banner.ctaText,
+  ctaLink: banner.ctaLink,
+  mediaType: banner.mediaType,
+  imageUrl: banner.imageUrl,
+  videoUrl: banner.videoUrl,
+});
+const validateCompetitionDates = (
+  competitionDate,
+  registrationStartDate,
+  registrationEndDate
+) => {
   const competition = normalizeDate(competitionDate);
   const registration = normalizeDate(registrationStartDate);
+  const registrationEnd = normalizeDate(registrationEndDate);
 
-  if (!competition || !registration) {
-    return null; // Keep invalid/missing-date handling in existing validation
+  if (competition && registration && registration > competition) {
+    return 'Registration Start Date must be on or before the Competition Date.';
   }
 
-  if (registration > competition) {
-    return 'Registration Start Date must be on or before the Competition Date.';
+  if (registrationEnd && registration && registrationEnd < registration) {
+    return 'Registration Due Date must be on or after the Registration Start Date.';
   }
 
   return null;
 };
 const generateCompetitionSlug = (title, id) => {
-  const slug = String(title || '')
+  const baseSlug = String(title || '')
     .toLowerCase()
     .trim()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
 
-  return `${slug}-${id}`;
+  return `${baseSlug || 'competition'}-${id}`;
 };
 
 /* -------------------------------------------------------
@@ -598,7 +615,7 @@ export const getActiveCompetitionBanner = async (req, res) => {
 
     return res.json({
       success: true,
-      banner: rows[0] ? formatBanner(rows[0]) : null,
+      banner: rows[0] ? formatPublicBanner(rows[0]) : null,
     });
   } catch (err) {
     console.error('Get Active Competition Banner Error:', err);
@@ -645,6 +662,7 @@ const formatCompetition = (row) => ({
   slug: row.slug,
   competitionDate: row.competition_date,
   registrationStartDate: row.registration_start_date,
+  registrationEndDate: row.registration_end_date,
   topic: row.topic,
   advisorOrganizer: row.advisor_organizer,
   competitionUrl: row.competition_url,
@@ -657,12 +675,30 @@ const formatCompetition = (row) => ({
   updatedAt: row.updated_at,
 });
 
+const formatPublicCompetition = (row) => ({
+  id: String(row.id),
+  title: row.title,
+  slug: row.slug,
+  competitionDate: row.competition_date,
+  registrationStartDate: row.registration_start_date,
+  registrationEndDate: row.registration_end_date,
+  topic: row.topic,
+  advisorOrganizer: row.advisor_organizer,
+  competitionUrl: row.competition_url,
+  overview: row.overview,
+  objective: row.objective,
+  participants: row.participants,
+  imageUrl: row.image_url,
+  isActive: Boolean(row.is_active),
+});
+
 const competitionColumns = `
   id,
   title,
     slug,
   competition_date,
   registration_start_date,
+  registration_end_date,
   topic,
   advisor_organizer,
   competition_url,
@@ -770,9 +806,19 @@ const validateCompetition = (body) => {
 
   if (
     !isValidDate(body.competitionDate) ||
-    !isValidDate(body.registrationStartDate)
+    !isValidDate(body.registrationStartDate) ||
+    !isValidDate(body.registrationEndDate ?? body.registration_end_date)
   ) {
     errors.push('Please provide valid dates in YYYY-MM-DD format.');
+  }
+
+  const dateRangeError = validateCompetitionDates(
+    body.competitionDate,
+    body.registrationStartDate,
+    body.registrationEndDate ?? body.registration_end_date
+  );
+  if (dateRangeError) {
+    errors.push(dateRangeError);
   }
 
   const activeValue =
@@ -822,6 +868,60 @@ export const getCompetitions = async (req, res, next) => {
     return res.status(200).json({
       success: true,
       data: result.rows.map(formatCompetition),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getPublicCompetitions = async (req, res, next) => {
+  try {
+    const parsedLimit = parseInt(req.query?.limit, 10);
+    const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 24) : 24;
+
+    const result = await db.query(
+      `
+      SELECT ${competitionColumns}
+      FROM competitions
+      WHERE is_active = TRUE
+      ORDER BY created_at DESC, id DESC
+      LIMIT $1
+    `,
+      [limit]
+    );
+
+    return res.status(200).json({
+      success: true,
+      data: result.rows.map(formatPublicCompetition),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getPublicCompetitionById = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const isNumericId = /^\d+$/.test(id);
+
+    const result = await db.query(
+      `SELECT ${competitionColumns}
+       FROM competitions
+       WHERE ${isNumericId ? 'id' : 'slug'} = $1
+         AND is_active = TRUE`,
+      [id]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Competition not found.',
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: formatPublicCompetition(result.rows[0]),
     });
   } catch (error) {
     next(error);
@@ -1015,13 +1115,14 @@ export const createCompetition = async (req, res, next) => {
     const imageValue =
       body.imageUrl !== undefined ? body.imageUrl : body.image;
 
-    // const slug = generateCompetitionSlug(body.title, body.topic);
+    const tempSlug = `temp-${crypto.randomUUID()}`;
+    const registrationEndDate = normalizeDate(
+      body.registrationEndDate !== undefined
+        ? body.registrationEndDate
+        : body.registration_end_date
+    );
 
-    const values = [
-      body.title.trim(),
-      slug,
-      normalizeDate(body.competitionDate),
-      normalizeDate(body.registrationStartDate),
+    const textValues = [
       normalizeText(body.topic),
       normalizeText(body.advisorOrganizer),
       normalizeText(body.competitionUrl),
@@ -1029,10 +1130,9 @@ export const createCompetition = async (req, res, next) => {
       normalizeText(body.objective),
       normalizeText(body.participants),
       normalizeText(imageValue),
-      isActive,
     ];
 
-    if (values.some((value) => value === null)) {
+    if (textValues.some((value) => value === null)) {
       return res.status(400).json({
         success: false,
         message:
@@ -1040,42 +1140,66 @@ export const createCompetition = async (req, res, next) => {
       });
     }
 
-    const result = await db.query(
-      `INSERT INTO competitions (
-        title,
-        slug,
-        competition_date,
-        registration_start_date,
-        topic,
-        advisor_organizer,
-        competition_url,
-        overview,
-        objective,
-        participants,
-        image_url,
-        is_active
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-      RETURNING ${competitionColumns}`,
-      values
-    );
+    const values = [
+      body.title.trim(),
+      tempSlug,
+      normalizeDate(body.competitionDate),
+      normalizeDate(body.registrationStartDate),
+      registrationEndDate,
+      ...textValues,
+      isActive,
+    ];
 
-    const competition = result.rows[0];
+    const client = await db.pool.connect();
+    let inTx = false;
+    let updatedResult;
+    try {
+      await client.query('BEGIN');
+      inTx = true;
 
-    // Generate slug using the newly created competition ID
-    const slug = generateCompetitionSlug(
-      competition.title,
-      competition.id
-    );
+      const result = await client.query(
+        `INSERT INTO competitions (
+          title,
+          slug,
+          competition_date,
+          registration_start_date,
+          registration_end_date,
+          topic,
+          advisor_organizer,
+          competition_url,
+          overview,
+          objective,
+          participants,
+          image_url,
+          is_active
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        RETURNING ${competitionColumns}`,
+        values
+      );
 
-    // Save the generated slug
-    const updatedResult = await db.query(
-      `UPDATE competitions
-       SET slug = $1
-       WHERE id = $2
-       RETURNING ${competitionColumns}`,
-      [slug, competition.id]
-    );
+      const competition = result.rows[0];
+      const slug = generateCompetitionSlug(
+        competition.title,
+        competition.id
+      );
+
+      updatedResult = await client.query(
+        `UPDATE competitions
+         SET slug = $1
+         WHERE id = $2
+         RETURNING ${competitionColumns}`,
+        [slug, competition.id]
+      );
+
+      await client.query('COMMIT');
+      inTx = false;
+    } catch (txError) {
+      if (inTx) await client.query('ROLLBACK').catch(() => {});
+      throw txError;
+    } finally {
+      client.release();
+    }
 
     return res.status(201).json({
       success: true,
@@ -1157,10 +1281,19 @@ export const updateCompetition = async (req, res, next) => {
       )
     );
 
+    const registrationEndDate = normalizeDate(
+      pick(
+        'registrationEndDate',
+        'registration_end_date',
+        existing.registration_end_date
+      )
+    );
+
     const dateError = validateCompetitionDates(
-  competitionDate,
-  registrationStartDate
-);
+      competitionDate,
+      registrationStartDate,
+      registrationEndDate
+    );
 
 if (dateError) {
   return res.status(400).json({
@@ -1212,14 +1345,13 @@ if (dateError) {
           : existing.is_active;
 
     const isActive = normalizeActive(activeInput, existing.is_active);
-    // const slug = generateCompetitionSlug(title, topic, id);
+    const titleChanged = title !== existing.title;
+    const slug =
+      !titleChanged && existing.slug
+        ? existing.slug
+        : generateCompetitionSlug(title, id);
 
-    const values = [
-      id,
-      title,
-      slug,
-      competitionDate,
-      registrationStartDate,
+    const textValues = [
       topic,
       advisorOrganizer,
       competitionUrl,
@@ -1227,16 +1359,26 @@ if (dateError) {
       objective,
       participants,
       imageUrl,
-      isActive,
     ];
 
-    if (values.some((value) => value === null)) {
+    if (textValues.some((value) => value === null)) {
       return res.status(400).json({
         success: false,
         message:
           'Please provide valid text values for the competition fields.',
       });
     }
+
+    const values = [
+      id,
+      title,
+      slug,
+      competitionDate,
+      registrationStartDate,
+      registrationEndDate,
+      ...textValues,
+      isActive,
+    ];
 
     const result = await db.query(
       `UPDATE competitions
@@ -1245,14 +1387,15 @@ if (dateError) {
          slug = $3,
          competition_date = $4,
          registration_start_date = $5,
-         topic = $6,
-         advisor_organizer = $7,
-         competition_url = $8,
-         overview = $9,
-         objective = $10,
-         participants = $11,
-         image_url = $12,
-         is_active = $13,
+         registration_end_date = $6,
+         topic = $7,
+         advisor_organizer = $8,
+         competition_url = $9,
+         overview = $10,
+         objective = $11,
+         participants = $12,
+         image_url = $13,
+         is_active = $14,
          updated_at = NOW()
        WHERE id = $1
        RETURNING ${competitionColumns}`,

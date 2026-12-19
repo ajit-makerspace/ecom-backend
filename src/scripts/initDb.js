@@ -360,7 +360,27 @@ export async function initDb() {
     await db.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS invoice_number VARCHAR(50);');
     await db.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS invoice_date TIMESTAMPTZ;');
     await db.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_date TIMESTAMPTZ;');
-    await db.query("UPDATE orders SET delivery_date = updated_at WHERE LOWER(status) = 'delivered' AND delivery_date IS NULL;");
+    await db.query(`
+      DO $$
+      DECLARE
+        v_status_type TEXT;
+      BEGIN
+        SELECT data_type INTO v_status_type
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'orders' AND column_name = 'status';
+
+        IF v_status_type = 'integer' THEN
+          UPDATE orders o
+          SET delivery_date = o.updated_at
+          FROM public.order_status_masters osm
+          WHERE osm.id = o.status
+            AND LOWER(osm.status_name) = 'delivered'
+            AND o.delivery_date IS NULL;
+        ELSE
+          UPDATE orders SET delivery_date = updated_at WHERE LOWER(status) = 'delivered' AND delivery_date IS NULL;
+        END IF;
+      END $$;
+    `);
     await db.query('CREATE UNIQUE INDEX IF NOT EXISTS uq_orders_invoice_number ON orders(invoice_number) WHERE invoice_number IS NOT NULL;');
     await db.query('CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders(user_id);');
     await db.query('CREATE INDEX IF NOT EXISTS idx_orders_customer_email ON orders(LOWER(customer_email));');
@@ -845,6 +865,16 @@ export async function initDb() {
       const firstProd = await db.query('SELECT id, name, sku, price, image_url FROM products LIMIT 1');
       if (firstProd.rows.length > 0) {
         const p = firstProd.rows[0];
+        let processingStatusValue = 'Processing';
+        const { rows: colTypeRows } = await db.query(
+          `SELECT data_type FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'orders' AND column_name = 'status'`
+        );
+        if (colTypeRows[0]?.data_type === 'integer') {
+          const { rows: stRows } = await db.query(
+            `SELECT id FROM public.order_status_masters WHERE LOWER(TRIM(status_name)) = 'processing' LIMIT 1`
+          );
+          processingStatusValue = stRows[0]?.id ?? 2;
+        }
         const orderRes = await db.query(
           `INSERT INTO orders (
              order_number, user_id, customer_name, customer_email, customer_phone,
@@ -867,7 +897,7 @@ export async function initDb() {
             0.00,
             0.00,
             p.price,
-            'Processing',
+            processingStatusValue,
             'Paid',
             'Credit Card',
           ]

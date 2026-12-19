@@ -118,12 +118,28 @@ export const getBanners = async (req, res) => {
 export const getPublicBanners = async (req, res) => {
   try {
     const { rows } = await db.query(`
-      SELECT ${BANNER_COLUMNS}
-      FROM banners
-      WHERE status = 1 AND banner_type=0
-        AND (starts_at IS NULL OR starts_at <= NOW())
-        AND (ends_at IS NULL OR ends_at >= NOW())
-      ORDER BY sort_order ASC, id ASC
+      SELECT
+        banner.*,
+        CASE WHEN hls.id IS NULL THEN NULL ELSE '/api/media/' || hls.id::text END AS "streamUrl"
+      FROM (
+        SELECT ${BANNER_COLUMNS}
+        FROM banners
+        WHERE status = 1 AND banner_type=0
+          AND (starts_at IS NULL OR starts_at <= NOW())
+          AND (ends_at IS NULL OR ends_at >= NOW())
+      ) AS banner
+      LEFT JOIN LATERAL (
+        SELECT candidate.id
+        FROM media_files AS original
+        JOIN media_files AS candidate
+          ON candidate.folder = original.folder
+         AND candidate.mime_type = 'application/vnd.apple.mpegurl'
+         AND candidate.filename LIKE regexp_replace(original.filename, '[.][^.]+$', '') || '-hls-%.m3u8'
+        WHERE original.id = substring(banner."videoUrl" FROM '/api/media/([0-9]+)')::integer
+        ORDER BY candidate.created_at DESC
+        LIMIT 1
+      ) AS hls ON true
+      ORDER BY banner."sortOrder" ASC, banner.id ASC
     `);
 
     return res.json({ success: true, count: rows.length, banners: rows });

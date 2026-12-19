@@ -2406,6 +2406,8 @@ const { rows } = await db.query(`
     bl.logo_url AS "brandLogoUrl",
     p.price,
     p.old_price AS "oldPrice",
+    COALESCE(p.stock, 0)::int AS stock,
+    COALESCE(p.low_stock_threshold, 10)::int AS "lowStockThreshold",
     p.weight,
     p.has_variants AS "hasVariants",
     p.is_featured AS "isFeatured",

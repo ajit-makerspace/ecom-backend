@@ -4,7 +4,7 @@ import jwt from 'jsonwebtoken';
 import db from '../../config/db.js';
 import { USER_TYPES, ROLE_PERMISSIONS, ADMIN_USER_TYPE_CODES } from '../../config/userTypes.js';
 import { JWT_SECRET } from '../../config/jwt.js';
-import { sendAdminCredentialsEmail } from '../../services/emailService.js';
+import { sendAdminCredentialsEmail, resolveAdminPortalUrl } from '../../services/emailService.js';
 import tokenService from '../../services/tokenService.js';
 
 // Raw SQL RBAC Login Controller
@@ -279,7 +279,7 @@ export const createAdminUser = async (req, res) => {
 
     const u = rows[0];
     const roleName = USER_TYPES[u.userType] || 'ADMIN';
-    const loginUrl = `${process.env.FRONTEND_URL || 'http://localhost:3000'}/makerspace/admin`;
+    const loginUrl = resolveAdminPortalUrl(req);
 
     // Dispatch automated credentials email
     try {

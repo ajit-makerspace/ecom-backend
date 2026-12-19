@@ -55,6 +55,12 @@ const toApiBrandLogo = (brandLogo) => ({
   sortOrder: Number(brandLogo.sortOrder ?? 0),
 });
 
+const toPublicBrandLogo = (brandLogo) => ({
+  id: brandLogo.id,
+  name: brandLogo.name,
+  logoUrl: brandLogo.logoUrl,
+});
+
 /* Get all non-deleted logos for the admin */
 export const getBrandLogos = async (req, res) => {
   try {
@@ -98,7 +104,7 @@ export const getUserBrandLogos = async (req, res) => {
       ORDER BY sort_order ASC, id ASC
     `);
 
-    const brandLogos = rows.map(toApiBrandLogo);
+    const brandLogos = rows.map(toPublicBrandLogo);
 
     return res.json({
       success: true,
@@ -444,7 +450,7 @@ export const getFilteredBrandLogos = async (req, res) => {
 
     const { rows } = await db.query(queryText, params);
 
-    const brandLogos = rows.map(toApiBrandLogo);
+    const brandLogos = rows.map(toPublicBrandLogo);
 
     return res.json({
       success: true,

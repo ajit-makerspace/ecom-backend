@@ -369,6 +369,7 @@ import { defaultFormats, defaultPlugins } from 'jimp';
 import webpFormat from '@jimp/wasm-webp';
 import db from '../config/db.js';
 import storageService from '../services/storageService.js';
+import { createHlsStream } from '../utils/optimizeVideo.js';
 
 // Polyfill Node.js fetch for local wasm files needed by @jsquash/webp in Jimp
 if (typeof globalThis.fetch === 'function') {
@@ -427,6 +428,12 @@ const CONVERTIBLE_IMAGE_MIME_TYPES = new Set([
 
 const VIDEO_MIME_TYPES = new Set(['video/mp4', 'video/webm', 'video/ogg']);
 const VIDEO_ALLOWED_FOLDERS = new Set(['banners', 'products']);
+const VIDEO_EXTENSIONS = {
+  'video/mp4': '.mp4',
+  'video/webm': '.webm',
+  'video/ogg': '.ogg',
+};
+const HLS_MIME_TYPE = 'application/vnd.apple.mpegurl';
 
 // 3D model file support
 const MODEL_EXTENSIONS = new Set([ '.stl',
@@ -455,6 +462,70 @@ const PRINT_MODEL_EXTENSIONS = new Set([
   '.stl',
   '.3mf',
 ]);
+
+const saveHlsStream = async ({ inputBuffer, mimeType, originalName, folder, safeName }) => {
+  const streamPrefix = `${path.parse(safeName).name}-hls-${crypto.randomBytes(6).toString('hex')}`;
+  const generated = await createHlsStream({
+    inputBuffer,
+    inputExtension: VIDEO_EXTENSIONS[mimeType],
+    filenamePrefix: streamPrefix,
+  });
+  const savedFiles = [];
+
+  try {
+    for (const segment of generated.segments) {
+      const saved = await storageService.saveFile({
+        buffer: segment.buffer,
+        filename: segment.filename,
+        folder,
+        mimeType: 'video/mp2t',
+        asyncFtp: true,
+      });
+      savedFiles.push({ filename: segment.filename, ...saved });
+    }
+
+    const playlistFilename = `${streamPrefix}.m3u8`;
+    const playlist = await storageService.saveFile({
+      buffer: generated.playlistBuffer,
+      filename: playlistFilename,
+      folder,
+      mimeType: HLS_MIME_TYPE,
+      asyncFtp: true,
+    });
+    savedFiles.push({ filename: playlistFilename, ...playlist });
+
+    const { rows } = await db.query(
+      `INSERT INTO media_files (filename, original_name, mime_type, file_size, folder, storage_type, storage_path, data)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, NULL)
+       RETURNING id`,
+      [
+        playlistFilename,
+        `${originalName} (HLS)`,
+        HLS_MIME_TYPE,
+        generated.playlistBuffer.length,
+        folder,
+        playlist.storageType,
+        playlist.storagePath,
+      ]
+    );
+
+    return rows[0].id;
+  } catch (err) {
+    for (const file of savedFiles) {
+      try {
+        await storageService.deleteFile({
+          storageType: file.storageType,
+          storagePath: file.storagePath,
+          filename: file.filename,
+          folder,
+        });
+      } catch (cleanupError) {
+        console.warn(`[Video HLS] Could not clean up ${file.filename}:`, cleanupError.message);
+      }
+    }
+    throw err;
+  }
+};
 
 const printModelUpload = multer({
   storage: multer.memoryStorage(),
@@ -794,6 +865,22 @@ export const handleSingleUpload = async (req, res) => {
 
     const mediaId = rows[0].id;
     const relativeUrl = `/api/media/${mediaId}`;
+    let streamUrl = null;
+
+    if (isVideo) {
+      try {
+        const hlsMediaId = await saveHlsStream({
+          inputBuffer: req.file.buffer,
+          mimeType: req.file.mimetype,
+          originalName: req.file.originalname,
+          folder,
+          safeName,
+        });
+        streamUrl = `/api/media/${hlsMediaId}`;
+      } catch (err) {
+        console.warn('[Video HLS] Could not generate optional HLS stream; original video is available:', err.message);
+      }
+    }
 
     return res.status(201).json({
       success: true,
@@ -810,6 +897,7 @@ export const handleSingleUpload = async (req, res) => {
       storageType: saveResult.storageType,
       storagePath: saveResult.storagePath,
       isFallback: saveResult.isFallback || false,
+      ...(isVideo && { streamUrl, streamingAvailable: Boolean(streamUrl) }),
     });
   } catch (err) {
     console.error('File Upload Error:', err);

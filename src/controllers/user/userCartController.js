@@ -1,6 +1,8 @@
 import db from '../../config/db.js';
+import { MAX_CART_ITEM_QUANTITY } from '../../services/orderPricingService.js';
+import { buildStockFlags, sanitizeImageList } from '../../utils/storefrontDto.js';
 
-export const MAX_CART_ITEM_QUANTITY = 10;
+export { MAX_CART_ITEM_QUANTITY };
 
 /**
  * Resolve or create active cart for logged-in user or guest visitor
@@ -117,8 +119,8 @@ export const fetchCartWithProducts = async (cartId) => {
       p.price,
       p.old_price AS "oldPrice",
       p.stock,
-      p.rating,
-      p.reviews_count AS "reviewsCount",
+      COALESCE((SELECT ROUND(AVG(pr.rating), 1) FROM product_reviews pr WHERE pr.product_id = p.id AND pr.status = 1), 0.0) AS rating,
+      COALESCE((SELECT COUNT(*)::int FROM product_reviews pr WHERE pr.product_id = p.id AND pr.status = 1), 0) AS "reviewsCount",
       p.brand,
       p.is_featured AS "isFeatured",
       p.is_new AS "isNew",
@@ -136,15 +138,8 @@ export const fetchCartWithProducts = async (cartId) => {
   );
 
   const items = rows.map((r) => {
-    let imagesArr = [];
-    if (Array.isArray(r.images)) {
-      imagesArr = r.images;
-    } else if (typeof r.images === 'string') {
-      try { imagesArr = JSON.parse(r.images); } catch (e) { imagesArr = []; }
-    }
-    if (imagesArr.length === 0 && r.image) {
-      imagesArr = [r.image];
-    }
+    const imagesArr = sanitizeImageList(r.images, r.image);
+    const stockFlags = buildStockFlags(r.stock);
 
     return {
       cartItemId: r.cartItemId,
@@ -157,8 +152,8 @@ export const fetchCartWithProducts = async (cartId) => {
         sku: r.sku,
         price: parseFloat(r.price || 0),
         oldPrice: r.oldPrice ? parseFloat(r.oldPrice) : null,
-        stock: r.stock,
-        rating: parseFloat(r.rating || 5.0),
+        ...stockFlags,
+        rating: parseFloat(r.rating || 0),
         reviewsCount: parseInt(r.reviewsCount || 0, 10),
         brand: r.brand,
         isFeatured: r.isFeatured,
