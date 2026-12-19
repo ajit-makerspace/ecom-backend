@@ -18,7 +18,7 @@ function handleDbError(res, err, fallbackMessage) {
   if (err?.code === '23503') {
     return res.status(400).json({
       success: false,
-      message: 'One or more selected brand or category IDs do not exist.',
+      message: 'One or more selected product, brand, or category IDs do not exist.',
     });
   }
   return res.status(500).json({
@@ -95,6 +95,7 @@ export const upsertFeatureMaster = async (req, res) => {
       INSERT INTO public.feature_section_masters (
         section_key,
         rule_name,
+        display_title,
         category_id,
         featured_product_id,
         offer_ends_at,
@@ -108,9 +109,10 @@ export const upsertFeatureMaster = async (req, res) => {
         created_by,
         updated_by
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)
       ON CONFLICT (section_key) DO UPDATE SET
         rule_name = EXCLUDED.rule_name,
+        display_title = EXCLUDED.display_title,
         category_id = EXCLUDED.category_id,
         featured_product_id = EXCLUDED.featured_product_id,
         offer_ends_at = EXCLUDED.offer_ends_at,
@@ -128,6 +130,7 @@ export const upsertFeatureMaster = async (req, res) => {
       [
         data.sectionKey,
         data.ruleName,
+        data.displayTitle,
         data.categoryId,
         data.featuredProductId,
         data.offerEndsAt,
