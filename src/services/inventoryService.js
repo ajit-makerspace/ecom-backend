@@ -222,6 +222,7 @@ export async function listAdminInventory(query = {}) {
         p.stock,
         COALESCE(p.low_stock_threshold, 10)::int AS "lowStockThreshold",
         p.last_restocked_at AS "lastRestockedAt",
+        GREATEST(im_last.last_movement_at, p.last_restocked_at) AS "lastStockUpdatedAt",
         p.category_id AS "categoryId",
         c.name AS "categoryName",
         p.sub_category_id AS "subCategoryId",
@@ -235,6 +236,11 @@ export async function listAdminInventory(query = {}) {
       LEFT JOIN public.categories c ON c.id = p.category_id AND c.status != 2
       LEFT JOIN public.subcategories sc ON sc.id = p.sub_category_id AND sc.status != 2
       LEFT JOIN public.brand_logos bl ON bl.id = p.brand_id AND bl.status != 2
+      LEFT JOIN (
+        SELECT product_id, MAX(created_at) AS last_movement_at
+        FROM public.inventory_movements
+        GROUP BY product_id
+      ) im_last ON im_last.product_id = p.id
       WHERE ${whereSql}
       ORDER BY p.stock ASC, p.id DESC
       `,

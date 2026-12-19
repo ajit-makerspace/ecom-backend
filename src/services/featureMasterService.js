@@ -59,81 +59,107 @@ export function validateFeatureRulePayload(sectionKeyRaw, body = {}) {
     return { error: 'Rule name is required.' };
   }
 
+  const isSpecialOffer = sectionKey === 'SPECIAL_OFFER';
+
+  let displayTitle = null;
+  if (isSpecialOffer) {
+    const rawDisplayTitle = body.displayTitle ?? body.display_title;
+    if (rawDisplayTitle !== undefined && rawDisplayTitle !== null) {
+      const normalized = String(rawDisplayTitle).replace(/\s+/g, ' ').trim();
+      if (normalized.length > 40) {
+        return { error: 'Card heading must be 40 characters or fewer.' };
+      }
+      displayTitle = normalized || null;
+    }
+  }
+
   let categoryId = null;
-  if (
-    body.categoryId !== undefined &&
-    body.categoryId !== null &&
-    body.categoryId !== '' &&
-    body.categoryId !== 'ALL'
-  ) {
-    const parsedCat = Number(body.categoryId);
-    if (!Number.isInteger(parsedCat) || parsedCat <= 0) {
-      return { error: 'Invalid categoryId.' };
-    }
-    categoryId = parsedCat;
-  }
-
-  const brandIds = parsePositiveIntArray(body.brandIds ?? body.brand_ids ?? []);
-
+  let brandIds = [];
   let minPrice = null;
-  if (body.minPrice !== undefined && body.minPrice !== null && body.minPrice !== '') {
-    const parsedMin = Number(body.minPrice);
-    if (!Number.isFinite(parsedMin) || parsedMin < 0) {
-      return { error: 'Minimum price must be 0 or greater.' };
-    }
-    minPrice = Number(parsedMin.toFixed(2));
-  }
-
   let maxPrice = null;
-  if (body.maxPrice !== undefined && body.maxPrice !== null && body.maxPrice !== '') {
-    const parsedMax = Number(body.maxPrice);
-    if (!Number.isFinite(parsedMax) || parsedMax < 0) {
-      return { error: 'Maximum price must be 0 or greater.' };
+  let maxItems = isSpecialOffer ? 1 : 8;
+  let sortByRaw = 'DISCOUNT_DESC';
+
+  if (!isSpecialOffer) {
+    if (
+      body.categoryId !== undefined &&
+      body.categoryId !== null &&
+      body.categoryId !== '' &&
+      body.categoryId !== 'ALL'
+    ) {
+      const parsedCat = Number(body.categoryId);
+      if (!Number.isInteger(parsedCat) || parsedCat <= 0) {
+        return { error: 'Invalid categoryId.' };
+      }
+      categoryId = parsedCat;
     }
-    maxPrice = Number(parsedMax.toFixed(2));
-  }
 
-  if (minPrice !== null && maxPrice !== null && minPrice > maxPrice) {
-    return { error: 'Minimum price cannot exceed maximum price.' };
-  }
+    brandIds = parsePositiveIntArray(body.brandIds ?? body.brand_ids ?? []);
 
-  const rawMaxItems = body.maxItems ?? body.max_items ?? (sectionKey === 'SPECIAL_OFFER' ? 1 : 8);
-  const parsedMaxItems = parseInt(rawMaxItems, 10);
-  const maxItems = Number.isFinite(parsedMaxItems)
-    ? Math.min(Math.max(parsedMaxItems, 1), 24)
-    : sectionKey === 'SPECIAL_OFFER'
-      ? 1
+    if (body.minPrice !== undefined && body.minPrice !== null && body.minPrice !== '') {
+      const parsedMin = Number(body.minPrice);
+      if (!Number.isFinite(parsedMin) || parsedMin < 0) {
+        return { error: 'Minimum price must be 0 or greater.' };
+      }
+      minPrice = Number(parsedMin.toFixed(2));
+    }
+
+    if (body.maxPrice !== undefined && body.maxPrice !== null && body.maxPrice !== '') {
+      const parsedMax = Number(body.maxPrice);
+      if (!Number.isFinite(parsedMax) || parsedMax < 0) {
+        return { error: 'Maximum price must be 0 or greater.' };
+      }
+      maxPrice = Number(parsedMax.toFixed(2));
+    }
+
+    if (minPrice !== null && maxPrice !== null && minPrice > maxPrice) {
+      return { error: 'Minimum price cannot exceed maximum price.' };
+    }
+
+    const rawMaxItems = body.maxItems ?? body.max_items ?? 8;
+    const parsedMaxItems = parseInt(rawMaxItems, 10);
+    maxItems = Number.isFinite(parsedMaxItems)
+      ? Math.min(Math.max(parsedMaxItems, 1), 24)
       : 8;
 
-  const sortByRaw = String(body.sortBy ?? body.sort_by ?? 'DISCOUNT_DESC')
-    .trim()
-    .toUpperCase();
-  if (!VALID_FEATURE_SORTS.has(sortByRaw)) {
-    return { error: 'Invalid sortBy option.' };
+    sortByRaw = String(body.sortBy ?? body.sort_by ?? 'DISCOUNT_DESC')
+      .trim()
+      .toUpperCase();
+    if (!VALID_FEATURE_SORTS.has(sortByRaw)) {
+      return { error: 'Invalid sortBy option.' };
+    }
   }
 
   let featuredProductId = null;
-  const rawFeaturedProductId = body.featuredProductId ?? body.featured_product_id;
-  if (
-    rawFeaturedProductId !== undefined &&
-    rawFeaturedProductId !== null &&
-    rawFeaturedProductId !== ''
-  ) {
-    const parsedProdId = Number(rawFeaturedProductId);
-    if (!Number.isInteger(parsedProdId) || parsedProdId <= 0) {
-      return { error: 'Invalid featuredProductId.' };
+  if (isSpecialOffer) {
+    const rawFeaturedProductId = body.featuredProductId ?? body.featured_product_id;
+    if (
+      rawFeaturedProductId !== undefined &&
+      rawFeaturedProductId !== null &&
+      rawFeaturedProductId !== ''
+    ) {
+      const parsedProdId = Number(rawFeaturedProductId);
+      if (!Number.isInteger(parsedProdId) || parsedProdId <= 0) {
+        return { error: 'Invalid featuredProductId.' };
+      }
+      featuredProductId = parsedProdId;
     }
-    featuredProductId = parsedProdId;
+
+    if (!featuredProductId) {
+      return { error: 'Please select a product for the Special Offer spotlight.' };
+    }
   }
 
   let offerEndsAt = null;
-  const rawOfferEndsAt = body.offerEndsAt ?? body.offer_ends_at;
-  if (rawOfferEndsAt !== undefined && rawOfferEndsAt !== null && String(rawOfferEndsAt).trim() !== '') {
-    const parsedDate = new Date(rawOfferEndsAt);
-    if (Number.isNaN(parsedDate.getTime())) {
-      return { error: 'Invalid offer end date/time.' };
+  if (isSpecialOffer) {
+    const rawOfferEndsAt = body.offerEndsAt ?? body.offer_ends_at;
+    if (rawOfferEndsAt !== undefined && rawOfferEndsAt !== null && String(rawOfferEndsAt).trim() !== '') {
+      const parsedDate = new Date(rawOfferEndsAt);
+      if (Number.isNaN(parsedDate.getTime())) {
+        return { error: 'Invalid offer end date/time.' };
+      }
+      offerEndsAt = parsedDate.toISOString();
     }
-    offerEndsAt = parsedDate.toISOString();
   }
 
   return {
@@ -141,6 +167,7 @@ export function validateFeatureRulePayload(sectionKeyRaw, body = {}) {
     data: {
       sectionKey,
       ruleName,
+      displayTitle,
       categoryId,
       brandIds,
       featuredProductId,
@@ -150,7 +177,11 @@ export function validateFeatureRulePayload(sectionKeyRaw, body = {}) {
       maxItems,
       sortBy: sortByRaw,
       requireInStock: body.requireInStock !== undefined ? Boolean(body.requireInStock) : true,
-      requireImage: body.requireImage !== undefined ? Boolean(body.requireImage) : true,
+      requireImage: isSpecialOffer
+        ? false
+        : body.requireImage !== undefined
+          ? Boolean(body.requireImage)
+          : true,
       isActive: body.isActive !== undefined ? Boolean(body.isActive) : true,
     },
   };
@@ -161,6 +192,7 @@ function formatRuleRow(row) {
     id: row.id,
     sectionKey: row.section_key,
     ruleName: row.rule_name,
+    displayTitle: row.display_title ? String(row.display_title).trim() : null,
     categoryId: row.category_id ?? null,
     featuredProductId:
       row.featured_product_id !== null && row.featured_product_id !== undefined
@@ -331,7 +363,7 @@ export async function getPublicHomeFeatureSections() {
           return [
             rule.sectionKey,
             {
-              ruleName: rule.ruleName,
+              displayTitle: null,
               sortBy: rule.sortBy,
               maxItems: 1,
               offerEndsAt: null,
@@ -349,7 +381,7 @@ export async function getPublicHomeFeatureSections() {
         return [
           rule.sectionKey,
           {
-            ruleName: rule.ruleName,
+            displayTitle: rule.displayTitle || null,
             sortBy: rule.sortBy,
             maxItems: 1,
             offerEndsAt: rule.offerEndsAt || null,
