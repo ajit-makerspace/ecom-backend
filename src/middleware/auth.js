@@ -78,11 +78,11 @@ export async function authenticateToken(req, res, next) {
 
     // Case B: Customer User
     const { rows } = await db.query(
-      'SELECT id, email, first_name, last_name, phone, role, status FROM users WHERE id = $1',
+      'SELECT id, email, first_name, last_name, phone, role, status, deleted_at FROM users WHERE id = $1',
       [decoded.id]
     );
 
-    if (rows.length === 0 || rows[0].status !== 1) {
+    if (rows.length === 0 || rows[0].status !== 1 || Boolean(rows[0].deleted_at)) {
       return res.status(401).json({ success: false, message: 'Invalid or deactivated customer session.' });
     }
 
@@ -160,10 +160,10 @@ export async function optionalAuth(req, res, next) {
 
     // Case B: Standard Customer lookup
     const { rows } = await db.query(
-      'SELECT id, email, first_name, last_name, phone, role, status FROM users WHERE id = $1',
+      'SELECT id, email, first_name, last_name, phone, role, status, deleted_at FROM users WHERE id = $1',
       [decoded.id]
     );
-    if (rows.length > 0 && rows[0].status === 1) {
+    if (rows.length > 0 && rows[0].status === 1 && !rows[0].deleted_at) {
       req.user = {
         ...rows[0],
         user_type: 2,

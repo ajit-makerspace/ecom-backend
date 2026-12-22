@@ -2,6 +2,7 @@ import express from 'express';
 import {
   getProfile,
   updateProfile,
+  deleteAccount,
   getAddresses,
   createAddress,
   updateAddress,
@@ -20,6 +21,7 @@ const router = express.Router();
 
 router.get('/profile', authenticateToken, getProfile);
 router.put('/profile', authenticateToken, updateProfile);
+router.delete('/profile', authenticateToken, deleteAccount);
 router.get('/addresses', authenticateToken, getAddresses);
 router.post('/addresses', authenticateToken, createAddress);
 router.put('/addresses/:id', authenticateToken, updateAddress);
