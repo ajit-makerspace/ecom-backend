@@ -177,10 +177,10 @@ export async function rotateRefreshToken(rawRefreshToken, metadata = {}) {
     user = adminRes.rows[0];
   } else {
     const userRes = await db.query(
-      'SELECT id, email, first_name, last_name, phone, gender, date_of_birth, profile_image_url, role, status FROM users WHERE id = $1',
+      'SELECT id, email, first_name, last_name, phone, gender, date_of_birth, profile_image_url, role, status, deleted_at FROM users WHERE id = $1',
       [tokenRecord.user_id]
     );
-    if (userRes.rows.length === 0 || userRes.rows[0].status !== 1) {
+    if (userRes.rows.length === 0 || userRes.rows[0].status !== 1 || Boolean(userRes.rows[0].deleted_at)) {
       const error = new Error('User account is inactive or no longer exists.');
       error.statusCode = 401;
       error.code = 'USER_INACTIVE';

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import db from '../../config/db.js';
 import { ensureProfileSchema } from '../../services/profileSchema.js';
 import { upsertUserGst, legalNameSetClause } from '../../services/userGstService.js';
@@ -448,5 +449,96 @@ export const saveGstProfile = async (req, res) => {
     return res.json({ success: true, message: 'GST Profile saved successfully.', gstProfile });
   } catch (err) {
     return handleError(res, err, 'Save GST Profile Error', 'Failed to save GST profile.');
+  }
+};
+
+// Soft-delete customer account (retains email & deactivated status, purges all user data)
+export const deleteAccount = async (req, res) => {
+  if (req.user?.adminId) {
+    return res.status(403).json({
+      success: false,
+      message: 'Administrator accounts cannot be deleted from the customer portal.',
+    });
+  }
+
+  const confirmation = String(req.body?.confirmation || '').trim().toUpperCase();
+  if (confirmation !== 'DELETE') {
+    return res.status(400).json({
+      success: false,
+      message: 'Type DELETE to confirm permanent account deletion.',
+    });
+  }
+
+  const userId = req.user.id;
+  const client = await db.pool.connect();
+  let inTx = false;
+
+  try {
+    await client.query('BEGIN');
+    inTx = true;
+
+    const { rows: userRows } = await client.query(
+      'SELECT id, email, status, deleted_at FROM public.users WHERE id = $1 FOR UPDATE',
+      [userId]
+    );
+
+    if (userRows.length === 0 || userRows[0].status !== 1 || Boolean(userRows[0].deleted_at)) {
+      await client.query('ROLLBACK');
+      inTx = false;
+      return res.status(404).json({
+        success: false,
+        message: 'Account not found or already deactivated.',
+      });
+    }
+
+    const userEmail = userRows[0].email;
+
+    // Purge all customer-owned data inside the same transaction
+    await client.query('DELETE FROM public.wishlists WHERE user_id = $1', [userId]);
+    await client.query('DELETE FROM public.carts WHERE users_id = $1', [userId]);
+    await client.query('DELETE FROM public.user_addresses WHERE user_id = $1', [userId]);
+    await client.query('DELETE FROM public.user_gst_numbers WHERE user_id = $1', [userId]);
+    await client.query('DELETE FROM public.refresh_tokens WHERE user_id = $1', [userId]);
+    await client.query('DELETE FROM public.user_logs WHERE user_id = $1', [userId]);
+    await client.query('DELETE FROM public.product_reviews WHERE user_id = $1', [userId]);
+    await client.query('DELETE FROM public.reviews WHERE customer_id = $1', [userId]);
+    await client.query('DELETE FROM public.bulk_enquiries WHERE user_id = $1', [userId]);
+    await client.query('DELETE FROM public.print_requests WHERE user_id = $1', [userId]);
+    await client.query('DELETE FROM public.payment_checkouts WHERE user_id = $1', [userId]);
+    await client.query('DELETE FROM public.orders WHERE user_id = $1', [userId]);
+    await client.query('DELETE FROM public.email_otps WHERE LOWER(email) = LOWER($1)', [userEmail]);
+
+    // Soft-delete profile: keep email stored, deactivate account, scrub PII & unusable password hash
+    const unusableHash = `DELETED_${crypto.randomBytes(32).toString('hex')}`;
+    await client.query(
+      `UPDATE public.users
+       SET
+         status = 0,
+         deleted_at = NOW(),
+         first_name = 'Deleted User',
+         last_name = NULL,
+         phone = NULL,
+         date_of_birth = NULL,
+         gender = NULL,
+         profile_image_url = NULL,
+         google_id = NULL,
+         password_hash = $2,
+         updated_at = NOW()
+       WHERE id = $1`,
+      [userId, unusableHash]
+    );
+
+    await client.query('COMMIT');
+    inTx = false;
+
+    return res.json({
+      success: true,
+      message: 'Your account has been deactivated and your personal data has been deleted.',
+    });
+  } catch (err) {
+    if (inTx) await client.query('ROLLBACK').catch(() => {});
+    return handleError(res, err, 'Delete Account Error', 'Failed to delete account.');
+  } finally {
+    client.release();
   }
 };
