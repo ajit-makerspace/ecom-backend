@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import db from '../config/db.js';
 
@@ -582,16 +583,22 @@ export async function initDb() {
     // SEEDING DATA
     // ==========================================
 
-    // 1. Seed Super Admin (superadmin@aura.com / admin123)
+    // 1. Seed Super Admin (never use a hardcoded password)
     const adminCheck = await db.query('SELECT id FROM admin_users WHERE LOWER(email) = $1', ['superadmin@aura.com']);
     if (adminCheck.rows.length === 0) {
-      const passwordHash = await bcrypt.hash('admin123', 10);
+      const configuredAdminPass = process.env.INITIAL_ADMIN_PASSWORD?.trim();
+      const generatedAdminPass = configuredAdminPass || crypto.randomBytes(16).toString('base64url');
+      const passwordHash = await bcrypt.hash(generatedAdminPass, 10);
       await db.query(
         `INSERT INTO admin_users (email, password_hash, first_name, last_name, user_type, status)
          VALUES ($1, $2, $3, $4, 1, 1)`,
         ['superadmin@aura.com', passwordHash, 'Super', 'Admin']
       );
-      console.log('✅ Seeded Super Admin: superadmin@aura.com / admin123');
+      if (configuredAdminPass) {
+        console.log('✅ Seeded Super Admin: superadmin@aura.com (password from INITIAL_ADMIN_PASSWORD)');
+      } else {
+        console.log(`✅ Seeded Super Admin: superadmin@aura.com / one-time password: ${generatedAdminPass}`);
+      }
     }
 
     // 2. Seed Default Customer (customer@makerspace.com / customer123)
