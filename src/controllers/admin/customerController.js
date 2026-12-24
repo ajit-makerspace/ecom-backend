@@ -11,6 +11,7 @@ export const getCustomers = async (req, res) => {
         u.phone,
         u.profile_image_url AS avatar,
         u.status,
+        u.deleted_at,
         u.created_at AS "joinedDate",
         u.last_login_at AS "lastLoginAt",
         COALESCE(o.orders_count, 0)::int AS "ordersCount",
@@ -41,8 +42,9 @@ export const getCustomers = async (req, res) => {
 
     const customers = rows.map((c) => {
       const totalSpent = parseFloat(c.totalSpent || 0);
-      let tier = c.status === 1 ? 'Active' : 'Inactive';
-      if (c.status === 1 && totalSpent >= 5000) {
+      const isActive = c.status === 1 && !c.deleted_at;
+      let tier = isActive ? 'Active' : 'Inactive';
+      if (isActive && totalSpent >= 5000) {
         tier = 'VIP';
       }
 
@@ -53,6 +55,7 @@ export const getCustomers = async (req, res) => {
         phone: c.phone || 'N/A',
         avatar: c.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&q=80',
         status: tier,
+        isDeleted: Boolean(c.deleted_at),
         joinedDate: new Date(c.joinedDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
         ordersCount: c.ordersCount,
         totalOrders: c.ordersCount,
@@ -82,7 +85,14 @@ export const updateCustomerStatus = async (req, res) => {
 
     const { rows } = await db.query(
       `UPDATE users
-       SET status = $1, updated_at = NOW()
+       SET
+         status = $1::smallint,
+         deleted_at = CASE WHEN $1::smallint = 1 THEN NULL ELSE deleted_at END,
+         first_name = CASE
+           WHEN $1::smallint = 1 AND first_name = 'Deleted User' THEN split_part(email, '@', 1)
+           ELSE first_name
+         END,
+         updated_at = NOW()
        WHERE id = $2
        RETURNING id, email, first_name, last_name, status`,
       [statusInt, id]
@@ -90,6 +100,10 @@ export const updateCustomerStatus = async (req, res) => {
 
     if (rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Customer not found.' });
+    }
+
+    if (statusInt === 0) {
+      await db.query('DELETE FROM public.refresh_tokens WHERE user_id = $1', [id]);
     }
 
     const c = rows[0];

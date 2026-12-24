@@ -233,13 +233,29 @@ const sendFileBuffer = (res, data, filename, rangeHeader, customMime = null) => 
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
 
-  // Handle Range request for video streaming
+  // Handle Range request for chunked video streaming
   if (rangeHeader && mimeType.startsWith('video/')) {
-    const parts = rangeHeader.replace(/bytes=/, '').split('-');
-    const start = parseInt(parts[0], 10);
-    const end = parts[1] ? parseInt(parts[1], 10) : totalSize - 1;
+    const match = /^bytes=(\d+)-(\d*)$/.exec(String(rangeHeader).trim());
+    if (!match) {
+      res.status(416).setHeader('Content-Range', `bytes */${totalSize}`);
+      return res.end();
+    }
 
-    if (start >= totalSize || end >= totalSize) {
+    const MAX_VIDEO_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MB chunk for fast playback startup
+    const start = Number.parseInt(match[1], 10);
+    const requestedEnd = match[2] ? Number.parseInt(match[2], 10) : null;
+
+    if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) {
+      res.status(416).setHeader('Content-Range', `bytes */${totalSize}`);
+      return res.end();
+    }
+
+    const end =
+      requestedEnd !== null && Number.isSafeInteger(requestedEnd)
+        ? Math.min(requestedEnd, totalSize - 1)
+        : Math.min(start + MAX_VIDEO_CHUNK_BYTES - 1, totalSize - 1);
+
+    if (end < start) {
       res.status(416).setHeader('Content-Range', `bytes */${totalSize}`);
       return res.end();
     }

@@ -3,6 +3,10 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import db from '../../config/db.js';
 import { JWT_SECRET } from '../../config/jwt.js';
+import {
+  DEACTIVATED_ACCOUNT_SUPPORT_MESSAGE,
+  getAccountReactivationStatus,
+} from '../../config/constant.js';
 import emailService from '../../services/emailService.js';
 import tokenService from '../../services/tokenService.js';
 
@@ -50,52 +54,102 @@ export const registerUser = async (req, res) => {
 
     // Check if user email already exists
     const existingUser = await db.query(
-      'SELECT id FROM users WHERE LOWER(email) = $1',
+      'SELECT id, status, deleted_at FROM users WHERE LOWER(email) = $1',
       [cleanEmail]
     );
 
+    let reactivateUserId = null;
     if (existingUser.rows.length > 0) {
-      return res.status(409).json({
-        success: false,
-        message: 'An account with this email address already exists.',
-      });
+      const existing = existingUser.rows[0];
+      if (existing.status !== 1 && Boolean(existing.deleted_at)) {
+        const reactivation = getAccountReactivationStatus(existing.deleted_at);
+        if (!reactivation.canReactivate) {
+          return res.status(403).json({
+            success: false,
+            code: 'ACCOUNT_REACTIVATION_COOLDOWN',
+            message: reactivation.message,
+          });
+        }
+        reactivateUserId = existing.id;
+      } else if (existing.status !== 1) {
+        return res.status(403).json({
+          success: false,
+          message: DEACTIVATED_ACCOUNT_SUPPORT_MESSAGE,
+        });
+      } else {
+        return res.status(409).json({
+          success: false,
+          message: 'An account with this email address already exists.',
+        });
+      }
     }
 
     // Secure bcrypt hashing (NO plaintext passwords stored!)
     const saltRounds = 10;
     const passwordHash = await bcrypt.hash(cleanPassword, saltRounds);
 
-    const insertUserQuery = `
-      INSERT INTO users (
-        email,
-        password_hash,
-        role,
-        status,
-        first_name,
-        last_name,
-        phone,
-        date_of_birth,
-        gender,
-        profile_image_url,
-        last_login_at,
-        created_at,
-        updated_at
-      ) VALUES ($1, $2, 1, 1, $3, $4, $5, $6, $7, $8, NOW(), NOW(), NOW())
-      RETURNING id, email, first_name, last_name, phone, gender, date_of_birth, role, status, created_at;
-    `;
+    let newUserRes;
+    if (reactivateUserId) {
+      newUserRes = await db.query(
+        `UPDATE users
+         SET
+           password_hash = $1,
+           status = 1,
+           deleted_at = NULL,
+           first_name = $2,
+           last_name = $3,
+           phone = $4,
+           date_of_birth = $5,
+           gender = $6,
+           profile_image_url = $7,
+           last_login_at = NOW(),
+           updated_at = NOW()
+         WHERE id = $8 AND deleted_at IS NOT NULL
+         RETURNING id, email, first_name, last_name, phone, gender, date_of_birth, role, status, created_at;`,
+        [
+          passwordHash,
+          cleanFirstName,
+          cleanLastName,
+          cleanPhone,
+          cleanDob,
+          cleanGender,
+          profile_image_url || null,
+          reactivateUserId,
+        ]
+      );
+    } else {
+      const insertUserQuery = `
+        INSERT INTO users (
+          email,
+          password_hash,
+          role,
+          status,
+          first_name,
+          last_name,
+          phone,
+          date_of_birth,
+          gender,
+          profile_image_url,
+          last_login_at,
+          created_at,
+          updated_at
+        ) VALUES ($1, $2, 1, 1, $3, $4, $5, $6, $7, $8, NOW(), NOW(), NOW())
+        RETURNING id, email, first_name, last_name, phone, gender, date_of_birth, role, status, created_at;
+      `;
 
-    const userValues = [
-      cleanEmail,
-      passwordHash,
-      cleanFirstName,
-      cleanLastName,
-      cleanPhone,
-      cleanDob,
-      cleanGender,
-      profile_image_url || null,
-    ];
+      const userValues = [
+        cleanEmail,
+        passwordHash,
+        cleanFirstName,
+        cleanLastName,
+        cleanPhone,
+        cleanDob,
+        cleanGender,
+        profile_image_url || null,
+      ];
 
-    const newUserRes = await db.query(insertUserQuery, userValues);
+      newUserRes = await db.query(insertUserQuery, userValues);
+    }
     const user = newUserRes.rows[0];
 
     // Optionally insert default user address if address_line_1 provided
@@ -194,7 +248,7 @@ export const loginUser = async (req, res) => {
     const phoneLookup = sanitizedDigits.length >= 7 ? sanitizedDigits.replace(/^91/, '') : '';
 
     const { rows } = await db.query(
-      `SELECT id, email, password_hash, first_name, last_name, phone, gender, date_of_birth, status, profile_image_url
+      `SELECT id, email, password_hash, first_name, last_name, phone, gender, date_of_birth, status, deleted_at, profile_image_url
        FROM users
        WHERE LOWER(email) = $1
           OR phone = $1
@@ -211,8 +265,23 @@ export const loginUser = async (req, res) => {
 
     const user = rows[0];
 
+    if (user.status !== 1 && Boolean(user.deleted_at)) {
+      const reactivation = getAccountReactivationStatus(user.deleted_at);
+      if (!reactivation.canReactivate) {
+        return res.status(403).json({
+          success: false,
+          code: 'ACCOUNT_REACTIVATION_COOLDOWN',
+          message: reactivation.message,
+        });
+      }
+      return res.status(401).json({
+        success: false,
+        message: 'This account was deleted. Please sign in with Email OTP, Google, or Sign Up to reactivate it.',
+      });
+    }
+
     if (user.status !== 1) {
-      return res.status(403).json({ success: false, message: 'Your account has been deactivated. Please contact support.' });
+      return res.status(403).json({ success: false, message: DEACTIVATED_ACCOUNT_SUPPORT_MESSAGE });
     }
 
     // Verify bcrypt hash securely
@@ -317,13 +386,37 @@ export const sendLoginOtp = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Please enter a valid email address.' });
     }
 
-    // Check if user exists to retrieve first name
+    // Check if user exists to retrieve first name and verify status (enforce cooldown on self-deleted accounts)
     const { rows: userRows } = await db.query(
-      'SELECT first_name FROM users WHERE LOWER(email) = $1',
+      'SELECT first_name, status, deleted_at FROM users WHERE LOWER(email) = $1',
       [cleanEmail]
     );
 
-    const firstName = userRows.length > 0 && userRows[0].first_name ? userRows[0].first_name : 'Maker';
+    if (userRows.length > 0) {
+      if (userRows[0].status !== 1 && Boolean(userRows[0].deleted_at)) {
+        const reactivation = getAccountReactivationStatus(userRows[0].deleted_at);
+        if (!reactivation.canReactivate) {
+          return res.status(403).json({
+            success: false,
+            code: 'ACCOUNT_REACTIVATION_COOLDOWN',
+            message: reactivation.message,
+          });
+        }
+      } else if (userRows[0].status !== 1) {
+        return res.status(403).json({
+          success: false,
+          message: DEACTIVATED_ACCOUNT_SUPPORT_MESSAGE,
+        });
+      }
+    }
+
+    const firstName =
+      userRows.length > 0 &&
+      userRows[0].status === 1 &&
+      userRows[0].first_name &&
+      userRows[0].first_name !== 'Deleted User'
+        ? userRows[0].first_name
+        : 'Maker';
 
     // Invalidate previous active login OTPs for this email
     await db.query(
@@ -442,7 +535,7 @@ export const verifyLoginOtp = async (req, res) => {
 
     // Check if user already exists
     const { rows: userRows } = await db.query(
-      `SELECT id, email, first_name, last_name, phone, gender, date_of_birth, status, profile_image_url
+      `SELECT id, email, first_name, last_name, phone, gender, date_of_birth, status, deleted_at, profile_image_url
        FROM users
        WHERE LOWER(email) = $1`,
       [cleanEmail]
@@ -452,11 +545,44 @@ export const verifyLoginOtp = async (req, res) => {
 
     if (userRows.length > 0) {
       user = userRows[0];
-      if (user.status !== 1) {
-        return res.status(403).json({ success: false, message: 'Your account has been deactivated. Please contact support.' });
+      if (user.status !== 1 && Boolean(user.deleted_at)) {
+        const reactivation = getAccountReactivationStatus(user.deleted_at);
+        if (!reactivation.canReactivate) {
+          return res.status(403).json({
+            success: false,
+            code: 'ACCOUNT_REACTIVATION_COOLDOWN',
+            message: reactivation.message,
+          });
+        }
+        const autoFirstName = cleanEmail.split('@')[0];
+        const reactivated = await db.query(
+          `UPDATE users
+           SET status = 1,
+               deleted_at = NULL,
+               first_name = $1,
+               last_login_at = NOW(),
+               updated_at = NOW()
+           WHERE id = $2
+           RETURNING id, email, first_name, last_name, phone, gender, date_of_birth, status, profile_image_url`,
+          [autoFirstName, user.id]
+        );
+        user = reactivated.rows[0];
+      } else if (user.status !== 1) {
+        return res.status(403).json({ success: false, message: DEACTIVATED_ACCOUNT_SUPPORT_MESSAGE });
+      } else {
+        // If Super Admin reactivated a deleted account, clear deleted_at & refresh placeholder name
+        const reactivated = await db.query(
+          `UPDATE users
+           SET deleted_at = NULL,
+               first_name = CASE WHEN first_name = 'Deleted User' THEN $1 ELSE first_name END,
+               last_login_at = NOW(),
+               updated_at = NOW()
+           WHERE id = $2
+           RETURNING id, email, first_name, last_name, phone, gender, date_of_birth, status, profile_image_url`,
+          [cleanEmail.split('@')[0], user.id]
+        );
+        user = reactivated.rows[0];
       }
-      // Update last login
-      await db.query('UPDATE users SET last_login_at = NOW() WHERE id = $1', [user.id]);
     } else {
       // Auto-create customer account on first successful OTP login
       const autoFirstName = cleanEmail.split('@')[0];
@@ -526,12 +652,19 @@ export const sendPasswordResetOtp = async (req, res) => {
     const cleanEmail = String(email).toLowerCase().trim();
 
     const { rows: userRows } = await db.query(
-      'SELECT id, first_name FROM users WHERE LOWER(email) = $1',
+      'SELECT id, first_name, status, deleted_at FROM users WHERE LOWER(email) = $1',
       [cleanEmail]
     );
 
     if (userRows.length === 0) {
       return res.status(404).json({ success: false, message: 'No account found with this email address.' });
+    }
+
+    if (userRows[0].status !== 1 || Boolean(userRows[0].deleted_at)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Your account has been deactivated. Please contact support.',
+      });
     }
 
     const firstName = userRows[0].first_name || 'Maker';
@@ -626,11 +759,22 @@ export const resetPasswordWithOtp = async (req, res) => {
       });
     }
 
+    const { rows: targetUsers } = await db.query(
+      'SELECT id, status, deleted_at FROM users WHERE LOWER(email) = $1',
+      [cleanEmail]
+    );
+    if (targetUsers.length === 0 || targetUsers[0].status !== 1 || Boolean(targetUsers[0].deleted_at)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Your account has been deactivated. Please contact support.',
+      });
+    }
+
     await db.query('UPDATE email_otps SET is_used = true WHERE id = $1', [activeOtp.id]);
 
     const passwordHash = await bcrypt.hash(String(newPassword).trim(), 10);
     await db.query(
-      'UPDATE users SET password_hash = $1, updated_at = NOW() WHERE LOWER(email) = $2',
+      'UPDATE users SET password_hash = $1, updated_at = NOW() WHERE LOWER(email) = $2 AND status = 1 AND deleted_at IS NULL',
       [passwordHash, cleanEmail]
     );
 
@@ -777,7 +921,7 @@ export const googleLoginUser = async (req, res) => {
 
     // 3. Find existing user by google_id or email
     const { rows: existingRows } = await db.query(
-      `SELECT id, email, first_name, last_name, phone, gender, date_of_birth, status, profile_image_url, google_id
+      `SELECT id, email, first_name, last_name, phone, gender, date_of_birth, status, deleted_at, profile_image_url, google_id
        FROM users
        WHERE google_id = $1 OR LOWER(email) = $2
        LIMIT 1`,
@@ -790,23 +934,52 @@ export const googleLoginUser = async (req, res) => {
     if (existingRows.length > 0) {
       user = existingRows[0];
 
-      if (user.status !== 1) {
+      if (user.status !== 1 && Boolean(user.deleted_at)) {
+        const reactivation = getAccountReactivationStatus(user.deleted_at);
+        if (!reactivation.canReactivate) {
+          return res.status(403).json({
+            success: false,
+            code: 'ACCOUNT_REACTIVATION_COOLDOWN',
+            message: reactivation.message,
+          });
+        }
+        const reactivated = await db.query(
+          `UPDATE users
+           SET status = 1,
+               deleted_at = NULL,
+               first_name = $1,
+               last_name = $2,
+               profile_image_url = $3,
+               google_id = $4,
+               last_login_at = NOW(),
+               updated_at = NOW()
+           WHERE id = $5
+           RETURNING id, email, first_name, last_name, phone, gender, date_of_birth, status, profile_image_url, google_id`,
+          [googleUser.firstName, googleUser.lastName, googleUser.picture, googleUser.googleId, user.id]
+        );
+        user = reactivated.rows[0];
+      } else if (user.status !== 1) {
         return res.status(403).json({
           success: false,
-          message: 'Your account has been deactivated. Please contact support.',
+          message: DEACTIVATED_ACCOUNT_SUPPORT_MESSAGE,
         });
+      } else {
+        // Update google_id, profile image if missing, clear any stale deleted_at, and refresh placeholder name
+        const reactivated = await db.query(
+          `UPDATE users
+           SET deleted_at = NULL,
+               first_name = CASE WHEN first_name = 'Deleted User' THEN $1 ELSE first_name END,
+               last_name = CASE WHEN first_name = 'Deleted User' AND last_name IS NULL THEN $2 ELSE last_name END,
+               google_id = COALESCE(google_id, $3),
+               profile_image_url = COALESCE(profile_image_url, $4),
+               last_login_at = NOW(),
+               updated_at = NOW()
+           WHERE id = $5
+           RETURNING id, email, first_name, last_name, phone, gender, date_of_birth, status, profile_image_url, google_id`,
+          [googleUser.firstName, googleUser.lastName, googleUser.googleId, googleUser.picture, user.id]
+        );
+        user = reactivated.rows[0];
       }
-
-      // Update google_id, profile image if missing, and last_login_at
-      await db.query(
-        `UPDATE users
-         SET google_id = COALESCE(google_id, $1),
-             profile_image_url = COALESCE(profile_image_url, $2),
-             last_login_at = NOW(),
-             updated_at = NOW()
-         WHERE id = $3`,
-        [googleUser.googleId, googleUser.picture, user.id]
-      );
     } else {
       // 4. Create new user with Google profile
       isNewUser = true;
