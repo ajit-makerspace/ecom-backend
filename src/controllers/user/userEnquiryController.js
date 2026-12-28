@@ -7,6 +7,7 @@ import {
   isValidIndianPhone,
   isValidEmail,
 } from '../../utils/validators.js';
+import { recordUserConsent } from '../../services/consentService.js';
 
 const ALLOWED_SOURCES = new Set([
   'BULK_ENQUIRY_FORM',
@@ -320,6 +321,21 @@ export const createBulkEnquiry = async (req, res) => {
 
     const result = await db.query(insertQuery, values);
     const saved = result.rows[0];
+
+    // Log DPDP Act, 2023 consent audit record
+    try {
+      const reqIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || null;
+      const reqUa = req.headers['user-agent'] || null;
+      await recordUserConsent({
+        userId,
+        email: cleanEmail,
+        purpose: source === 'SUPPORT_GRIEVANCE' ? 'SUPPORT_GRIEVANCE' : 'BULK_ENQUIRY',
+        ipAddress: reqIp,
+        userAgent: reqUa,
+      });
+    } catch (consentErr) {
+      console.warn('[DPDP Consent] Failed to record enquiry consent:', consentErr.message);
+    }
 
     console.log(
       `[Bulk Enquiry] Received #${referenceNo} (${source}) from ${cleanFullName} (${cleanEmail}) with ${validItems.length} item(s) & file: ${fileName || 'none'}`
