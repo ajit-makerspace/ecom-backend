@@ -9,6 +9,7 @@ import {
 } from '../../config/constant.js';
 import emailService from '../../services/emailService.js';
 import tokenService from '../../services/tokenService.js';
+import { recordUserConsent } from '../../services/consentService.js';
 
 // Customer Registration Controller (Inserts into public.users and optionally public.user_addresses)
 export const registerUser = async (req, res) => {
@@ -28,6 +29,11 @@ export const registerUser = async (req, res) => {
       state,
       postal_code,
       country = 'India',
+      is_adult,
+      adult_declaration,
+      guardian_name,
+      guardian_email,
+      guardian_consent,
     } = req.body;
 
     if (!email || !password || !first_name) {
@@ -37,7 +43,52 @@ export const registerUser = async (req, res) => {
       });
     }
 
+    // DPDP Act, 2023 (Section 9) Age Declaration & Verifiable Guardian Consent
+    if (typeof is_adult !== 'boolean') {
+      return res.status(400).json({
+        success: false,
+        message: 'Please confirm your age group (18 or older, or under 18 with guardian consent).',
+      });
+    }
+
     const cleanEmail = String(email).toLowerCase().trim();
+    const cleanGuardianName = guardian_name ? String(guardian_name).trim() : '';
+    const cleanGuardianEmail = guardian_email ? String(guardian_email).toLowerCase().trim() : '';
+    const guardianEmailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+    if (is_adult) {
+      if (adult_declaration !== true) {
+        return res.status(400).json({
+          success: false,
+          message: 'Please confirm that you are 18 years or older to create an account.',
+        });
+      }
+    } else {
+      if (cleanGuardianName.length < 2) {
+        return res.status(400).json({
+          success: false,
+          message: 'Parent or legal guardian name is required for users under 18.',
+        });
+      }
+      if (!cleanGuardianEmail || !guardianEmailRegex.test(cleanGuardianEmail)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Please provide a valid parent or legal guardian email address.',
+        });
+      }
+      if (cleanGuardianEmail === cleanEmail) {
+        return res.status(400).json({
+          success: false,
+          message: 'Parent or legal guardian email must be different from the participant email.',
+        });
+      }
+      if (guardian_consent !== true) {
+        return res.status(400).json({
+          success: false,
+          message: 'Parent or legal guardian consent is required for users under 18.',
+        });
+      }
+    }
     const cleanPassword = String(password).trim();
     const cleanFirstName = String(first_name).trim();
     const cleanLastName = last_name ? String(last_name).trim() : null;
@@ -88,6 +139,10 @@ export const registerUser = async (req, res) => {
     const saltRounds = 10;
     const passwordHash = await bcrypt.hash(cleanPassword, saltRounds);
 
+    const isMinor = !is_adult;
+    const storedGuardianName = isMinor ? cleanGuardianName.slice(0, 150) : null;
+    const storedGuardianEmail = isMinor ? cleanGuardianEmail.slice(0, 255) : null;
+
     let newUserRes;
     if (reactivateUserId) {
       newUserRes = await db.query(
@@ -102,10 +157,14 @@ export const registerUser = async (req, res) => {
            date_of_birth = $5,
            gender = $6,
            profile_image_url = $7,
+           is_minor = $8,
+           guardian_name = $9,
+           guardian_email = $10,
+           age_consent_at = NOW(),
            last_login_at = NOW(),
            updated_at = NOW()
-         WHERE id = $8 AND deleted_at IS NOT NULL
-         RETURNING id, email, first_name, last_name, phone, gender, date_of_birth, role, status, created_at;`,
+         WHERE id = $11 AND deleted_at IS NOT NULL
+         RETURNING id, email, first_name, last_name, phone, gender, date_of_birth, role, status, is_minor, age_consent_at, created_at;`,
         [
           passwordHash,
           cleanFirstName,
@@ -114,6 +173,9 @@ export const registerUser = async (req, res) => {
           cleanDob,
           cleanGender,
           profile_image_url || null,
+          isMinor,
+          storedGuardianName,
+          storedGuardianEmail,
           reactivateUserId,
         ]
       );
@@ -130,11 +192,15 @@ export const registerUser = async (req, res) => {
           date_of_birth,
           gender,
           profile_image_url,
+          is_minor,
+          guardian_name,
+          guardian_email,
+          age_consent_at,
           last_login_at,
           created_at,
           updated_at
-        ) VALUES ($1, $2, 1, 1, $3, $4, $5, $6, $7, $8, NOW(), NOW(), NOW())
-        RETURNING id, email, first_name, last_name, phone, gender, date_of_birth, role, status, created_at;
+        ) VALUES ($1, $2, 1, 1, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW(), NOW(), NOW(), NOW())
+        RETURNING id, email, first_name, last_name, phone, gender, date_of_birth, role, status, is_minor, age_consent_at, created_at;
       `;
 
       const userValues = [
@@ -146,11 +212,42 @@ export const registerUser = async (req, res) => {
         cleanDob,
         cleanGender,
         profile_image_url || null,
+        isMinor,
+        storedGuardianName,
+        storedGuardianEmail,
       ];
 
       newUserRes = await db.query(insertUserQuery, userValues);
     }
     const user = newUserRes.rows[0];
+
+    // Log DPDP Act, 2023 consent audit record(s)
+    try {
+      const reqIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || null;
+      const reqUa = req.headers['user-agent'] || null;
+      await recordUserConsent({
+        userId: user.id,
+        email: cleanEmail,
+        purpose: 'ACCOUNT_SIGNUP',
+        isMinor,
+        guardianEmail: storedGuardianEmail,
+        ipAddress: reqIp,
+        userAgent: reqUa,
+      });
+      if (isMinor && storedGuardianEmail) {
+        await recordUserConsent({
+          userId: user.id,
+          email: cleanEmail,
+          purpose: 'GUARDIAN_CONSENT',
+          isMinor: true,
+          guardianEmail: storedGuardianEmail,
+          ipAddress: reqIp,
+          userAgent: reqUa,
+        });
+      }
+    } catch (consentErr) {
+      console.warn('[DPDP Consent] Failed to record signup consent:', consentErr.message);
+    }
 
     // Optionally insert default user address if address_line_1 provided
     let createdAddress = null;
