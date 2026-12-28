@@ -31,9 +31,6 @@ export const registerUser = async (req, res) => {
       country = 'India',
       is_adult,
       adult_declaration,
-      guardian_name,
-      guardian_email,
-      guardian_consent,
     } = req.body;
 
     if (!email || !password || !first_name) {
@@ -43,52 +40,16 @@ export const registerUser = async (req, res) => {
       });
     }
 
-    // DPDP Act, 2023 (Section 9) Age Declaration & Verifiable Guardian Consent
-    if (typeof is_adult !== 'boolean') {
+    // DPDP Act, 2023 (Section 9): Accounts are strictly 18+ only
+    if (is_adult !== true || adult_declaration !== true) {
       return res.status(400).json({
         success: false,
-        message: 'Please confirm your age group (18 or older, or under 18 with guardian consent).',
+        message:
+          'You must be 18 years or older to create an account. A parent or guardian must register on behalf of a minor.',
       });
     }
 
     const cleanEmail = String(email).toLowerCase().trim();
-    const cleanGuardianName = guardian_name ? String(guardian_name).trim() : '';
-    const cleanGuardianEmail = guardian_email ? String(guardian_email).toLowerCase().trim() : '';
-    const guardianEmailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-    if (is_adult) {
-      if (adult_declaration !== true) {
-        return res.status(400).json({
-          success: false,
-          message: 'Please confirm that you are 18 years or older to create an account.',
-        });
-      }
-    } else {
-      if (cleanGuardianName.length < 2) {
-        return res.status(400).json({
-          success: false,
-          message: 'Parent or legal guardian name is required for users under 18.',
-        });
-      }
-      if (!cleanGuardianEmail || !guardianEmailRegex.test(cleanGuardianEmail)) {
-        return res.status(400).json({
-          success: false,
-          message: 'Please provide a valid parent or legal guardian email address.',
-        });
-      }
-      if (cleanGuardianEmail === cleanEmail) {
-        return res.status(400).json({
-          success: false,
-          message: 'Parent or legal guardian email must be different from the participant email.',
-        });
-      }
-      if (guardian_consent !== true) {
-        return res.status(400).json({
-          success: false,
-          message: 'Parent or legal guardian consent is required for users under 18.',
-        });
-      }
-    }
     const cleanPassword = String(password).trim();
     const cleanFirstName = String(first_name).trim();
     const cleanLastName = last_name ? String(last_name).trim() : null;
@@ -139,9 +100,9 @@ export const registerUser = async (req, res) => {
     const saltRounds = 10;
     const passwordHash = await bcrypt.hash(cleanPassword, saltRounds);
 
-    const isMinor = !is_adult;
-    const storedGuardianName = isMinor ? cleanGuardianName.slice(0, 150) : null;
-    const storedGuardianEmail = isMinor ? cleanGuardianEmail.slice(0, 255) : null;
+    const isMinor = false;
+    const storedGuardianName = null;
+    const storedGuardianEmail = null;
 
     let newUserRes;
     if (reactivateUserId) {
@@ -229,22 +190,11 @@ export const registerUser = async (req, res) => {
         userId: user.id,
         email: cleanEmail,
         purpose: 'ACCOUNT_SIGNUP',
-        isMinor,
-        guardianEmail: storedGuardianEmail,
+        isMinor: false,
+        guardianEmail: null,
         ipAddress: reqIp,
         userAgent: reqUa,
       });
-      if (isMinor && storedGuardianEmail) {
-        await recordUserConsent({
-          userId: user.id,
-          email: cleanEmail,
-          purpose: 'GUARDIAN_CONSENT',
-          isMinor: true,
-          guardianEmail: storedGuardianEmail,
-          ipAddress: reqIp,
-          userAgent: reqUa,
-        });
-      }
     } catch (consentErr) {
       console.warn('[DPDP Consent] Failed to record signup consent:', consentErr.message);
     }
