@@ -1,6 +1,35 @@
 import db from '../../config/db.js';
 
-// Get All Customers with Lifetime Spend, Address & Orders Count
+// DPDP Act, 2023 (Sec. 8(5) / Rule 6) server-side PII masking helpers
+function maskEmail(email) {
+  const raw = String(email || '').trim();
+  const atIndex = raw.indexOf('@');
+  if (atIndex <= 0) return '—';
+  const local = raw.slice(0, atIndex);
+  const domain = raw.slice(atIndex + 1);
+  const visible = local.length >= 2 ? local.slice(0, 2) : local.slice(0, 1);
+  return `${visible}***@${domain}`;
+}
+
+function maskPhone(phone) {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (!digits) return '—';
+  if (digits.length <= 4) return '******';
+  return `${'*'.repeat(Math.max(6, digits.length - 4))}${digits.slice(-4)}`;
+}
+
+function maskAddress(address) {
+  const raw = String(address || '').trim();
+  if (!raw || raw === 'No address on file') return 'No address on file';
+  const parts = raw.split(',').map((p) => p.trim()).filter(Boolean);
+  // Keep only city/state region in roster to avoid exposing street-level PII
+  if (parts.length >= 2) {
+    return parts.slice(-2).join(', ');
+  }
+  return 'Protected location';
+}
+
+// Get All Customers with Lifetime Spend, Masked PII & Orders Count
 export const getCustomers = async (req, res) => {
   try {
     const { rows } = await db.query(`
@@ -50,17 +79,18 @@ export const getCustomers = async (req, res) => {
 
       return {
         id: c.id,
-        name: c.name.trim() || c.email.split('@')[0],
-        email: c.email,
-        phone: c.phone || 'N/A',
+        name: c.name.trim() || maskEmail(c.email),
+        email: maskEmail(c.email),
+        phone: maskPhone(c.phone),
         avatar: c.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&q=80',
         status: tier,
         isDeleted: Boolean(c.deleted_at),
+        isMasked: true,
         joinedDate: new Date(c.joinedDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
         ordersCount: c.ordersCount,
         totalOrders: c.ordersCount,
         totalSpent,
-        address: c.address,
+        address: maskAddress(c.address),
       };
     });
 
