@@ -4,6 +4,7 @@ import { generateOrderNumber } from '../utils/orderNumberGenerator.js';
 import { recordOrderPlaced } from './orderLifecycleService.js';
 import { resolveOrderStatusId, dispatchOrderWhatsappMessage } from './orderStatusService.js';
 import { upsertUserGst } from './userGstService.js';
+import { recordUserConsent } from './consentService.js';
 import { normalizeIndianPhone, isValidIndianPhone, isValidPincode, gstinError, isValidBusinessName } from '../utils/validators.js';
 import {
   OrderPricingError,
@@ -592,6 +593,17 @@ export async function finalizePaidCheckout({ payment, signature = null, fallback
 
     await client.query('COMMIT');
     inTx = false;
+
+    // Log DPDP Act, 2023 checkout consent audit record for Razorpay order
+    try {
+      await recordUserConsent({
+        userId,
+        email: orderData.email,
+        purpose: 'ORDER_CHECKOUT',
+      });
+    } catch (consentErr) {
+      console.warn('[DPDP Consent] Failed to record Razorpay checkout consent:', consentErr.message);
+    }
 
     dispatchOrderWhatsappMessage(
       {

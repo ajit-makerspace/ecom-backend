@@ -132,10 +132,22 @@ export const updateProfile = async (req, res) => {
 
     let cleanDob = null;
     if (date_of_birth) {
-      const d = new Date(date_of_birth);
-      const age = (Date.now() - d.getTime()) / (365.25 * 24 * 3600 * 1000);
-      if (isNaN(d.getTime()) || age < 13 || age > 120) errors.date_of_birth = 'Enter a valid date of birth.';
-      else cleanDob = String(date_of_birth).slice(0, 10);
+      const dobStr = String(date_of_birth).slice(0, 10);
+      const d = new Date(`${dobStr}T00:00:00Z`);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dobStr) || isNaN(d.getTime())) {
+        errors.date_of_birth = 'Enter a valid date of birth.';
+      } else {
+        const now = new Date();
+        const cutoff18 = new Date(Date.UTC(now.getUTCFullYear() - 18, now.getUTCMonth(), now.getUTCDate()));
+        const cutoff120 = new Date(Date.UTC(now.getUTCFullYear() - 120, now.getUTCMonth(), now.getUTCDate()));
+        if (d > cutoff18) {
+          errors.date_of_birth = 'You must be at least 18 years old.';
+        } else if (d < cutoff120) {
+          errors.date_of_birth = 'Enter a valid date of birth.';
+        } else {
+          cleanDob = dobStr;
+        }
+      }
     }
 
     const allowedGenders = ['Male', 'Female', 'Other', 'Prefer not to say'];

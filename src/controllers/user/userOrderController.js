@@ -14,6 +14,7 @@ import { recordOrderPlaced, ORDER_STATUS } from '../../services/orderLifecycleSe
 import { resolveOrderStatusId, dispatchOrderWhatsappMessage } from '../../services/orderStatusService.js';
 import { normalizeIndianPhone, isValidIndianPhone, isValidPincode, gstinError, isValidBusinessName } from '../../utils/validators.js';
 import { ensureLogisticsSchema } from '../../services/logisticsSchema.js';
+import { recordUserConsent } from '../../services/consentService.js';
 
 // Auto-migrate Razorpay & Delivery Date columns on orders table, and legacy order numbers
 async function ensureOrderColumns() {
@@ -423,6 +424,21 @@ export const placeOrder = async (req, res) => {
 
     await client.query('COMMIT');
     transactionStarted = false;
+
+    // Log DPDP Act, 2023 checkout consent audit record
+    try {
+      const reqIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || null;
+      const reqUa = req.headers['user-agent'] || null;
+      await recordUserConsent({
+        userId,
+        email: customerEmail,
+        purpose: 'ORDER_CHECKOUT',
+        ipAddress: reqIp,
+        userAgent: reqUa,
+      });
+    } catch (consentErr) {
+      console.warn('[DPDP Consent] Failed to record checkout consent:', consentErr.message);
+    }
 
     dispatchOrderWhatsappMessage(
       {
