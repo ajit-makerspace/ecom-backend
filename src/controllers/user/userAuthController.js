@@ -346,6 +346,26 @@ export const loginUser = async (req, res) => {
       [user.id]
     );
 
+    // Log DPDP Act, 2023 consent audit record for Google login/signup
+    try {
+      const reqIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || null;
+      const reqUa = req.headers['user-agent'] || null;
+      await db.query(
+        'UPDATE users SET age_consent_at = COALESCE(age_consent_at, NOW()) WHERE id = $1',
+        [user.id]
+      );
+      await recordUserConsent({
+        userId: user.id,
+        email: user.email,
+        purpose: 'ACCOUNT_SIGNUP',
+        isMinor: false,
+        ipAddress: reqIp,
+        userAgent: reqUa,
+      });
+    } catch (consentErr) {
+      console.warn('[DPDP Consent] Failed to record Google login consent:', consentErr.message);
+    }
+
     const tokenPair = await tokenService.generateTokenPair(user, 2, {
       ip: req.ip,
       userAgent: req.headers['user-agent'],
@@ -656,6 +676,26 @@ export const verifyLoginOtp = async (req, res) => {
       'SELECT id, address_line_1, city, state, postal_code, country FROM user_addresses WHERE user_id = $1 ORDER BY is_default DESC LIMIT 1',
       [user.id]
     );
+
+    // Log DPDP Act, 2023 consent audit record for OTP login/signup
+    try {
+      const reqIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || null;
+      const reqUa = req.headers['user-agent'] || null;
+      await db.query(
+        'UPDATE users SET age_consent_at = COALESCE(age_consent_at, NOW()) WHERE id = $1',
+        [user.id]
+      );
+      await recordUserConsent({
+        userId: user.id,
+        email: user.email,
+        purpose: 'ACCOUNT_SIGNUP',
+        isMinor: false,
+        ipAddress: reqIp,
+        userAgent: reqUa,
+      });
+    } catch (consentErr) {
+      console.warn('[DPDP Consent] Failed to record OTP login consent:', consentErr.message);
+    }
 
     // Issue Access & Refresh Tokens
     const tokenPair = await tokenService.generateTokenPair(user, 2, {
@@ -1071,6 +1111,26 @@ export const googleLoginUser = async (req, res) => {
       'SELECT id, address_line_1, city, state, postal_code, country FROM user_addresses WHERE user_id = $1 ORDER BY is_default DESC LIMIT 1',
       [user.id]
     );
+
+    // Log DPDP Act, 2023 consent audit record for Google login/signup
+    try {
+      const reqIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || null;
+      const reqUa = req.headers['user-agent'] || null;
+      await db.query(
+        'UPDATE users SET age_consent_at = COALESCE(age_consent_at, NOW()) WHERE id = $1',
+        [user.id]
+      );
+      await recordUserConsent({
+        userId: user.id,
+        email: user.email,
+        purpose: 'ACCOUNT_SIGNUP',
+        isMinor: false,
+        ipAddress: reqIp,
+        userAgent: reqUa,
+      });
+    } catch (consentErr) {
+      console.warn('[DPDP Consent] Failed to record Google login consent:', consentErr.message);
+    }
 
     const tokenPair = await tokenService.generateTokenPair(user, 2, {
       ip: req.ip,
