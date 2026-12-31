@@ -14,11 +14,13 @@ import {
   updateUserGstNumber,
   deleteUserGstNumber,
   setDefaultGstNumber,
+  lookupPincode,
 } from '../../controllers/user/userProfileController.js';
 import { authenticateToken } from '../../middleware/auth.js';
 
 const router = express.Router();
 
+router.get('/pincode/:pincode', lookupPincode);
 router.get('/profile', authenticateToken, getProfile);
 router.put('/profile', authenticateToken, updateProfile);
 router.delete('/profile', authenticateToken, deleteAccount);
