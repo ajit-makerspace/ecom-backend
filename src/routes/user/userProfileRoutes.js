@@ -1,4 +1,5 @@
 import express from 'express';
+import rateLimit from 'express-rate-limit';
 import {
   getProfile,
   updateProfile,
@@ -20,7 +21,15 @@ import { authenticateToken } from '../../middleware/auth.js';
 
 const router = express.Router();
 
-router.get('/pincode/:pincode', lookupPincode);
+const pincodeLookupLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many PIN code lookups. Please wait a moment.' },
+});
+
+router.get('/pincode/:pincode', pincodeLookupLimiter, lookupPincode);
 router.get('/profile', authenticateToken, getProfile);
 router.put('/profile', authenticateToken, updateProfile);
 router.delete('/profile', authenticateToken, deleteAccount);
