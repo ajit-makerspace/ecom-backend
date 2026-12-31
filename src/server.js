@@ -72,54 +72,40 @@ app.set('etag', false);
 // Global Middlewares
 // app.use(cors());
 
-// Allowed CORS Origins (Supports localhost, LAN IPs, and production domains)
-const allowedOrigins = [
-  'http://localhost:3000',
-  'http://localhost:3001',
-  'http://localhost:3005',
-  'http://localhost:3013',
-  'http://localhost:3014',
-  'http://localhost:3015',
-  'http://localhost:3016',
-  'http://localhost:3017',
-  'http://localhost:3055',
-  'http://localhost:3056',
-  'http://localhost:3057',
-  'http://localhost:3058',
-  'http://127.0.0.1:3000',
-  'http://127.0.0.1:3001',
-  'http://127.0.0.1:3005',
-  'http://127.0.0.1:3013',
-  'http://127.0.0.1:3014',
-  'http://127.0.0.1:3015',
-  'http://127.0.0.1:3016',
-  'http://127.0.0.1:3017',
-  'http://127.0.0.1:3055',
-  'http://127.0.0.1:3056',
-  'http://127.0.0.1:3057',
-  'http://127.0.0.1:3058',
+// Allowed CORS Origins: localhost/LAN only in non-production; strict HTTPS in production
+const isProduction = process.env.NODE_ENV === 'production';
+const envCorsOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+const prodAllowedOrigins = new Set([
   'https://makerspaceshop.com',
   'https://www.makerspaceshop.com',
   'https://test.makerspaceshop.com',
   'https://api.makerspaceshop.com',
   'https://api-test.makerspaceshop.com',
   'https://test-api.makerspaceshop.com',
-];
+  ...envCorsOrigins,
+]);
+
+const isAllowedOrigin = (origin) => {
+  if (prodAllowedOrigins.has(origin)) return true;
+  if (/^https:\/\/([a-z0-9-]+\.)*makerspaceshop\.com$/i.test(origin)) return true;
+  if (!isProduction) {
+    if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return true;
+    if (/^http:\/\/192\.168\.\d+\.\d+(:\d+)?$/.test(origin)) return true;
+  }
+  return false;
+};
 
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow server-to-server, curl, mobile apps, or same-origin requests with no origin header
+      // Allow server-to-server, curl, mobile apps, or same-origin requests with no Origin header
       if (!origin) return callback(null, true);
-      if (
-        allowedOrigins.includes(origin) ||
-        origin.endsWith('.makerspaceshop.com') ||
-        /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin) ||
-        /^http:\/\/192\.168\.\d+\.\d+(:\d+)?$/.test(origin)
-      ) {
-        return callback(null, true);
-      }
-      return callback(new Error(`Origin ${origin} not allowed by CORS`));
+      if (isAllowedOrigin(origin)) return callback(null, true);
+      return callback(null, false);
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
