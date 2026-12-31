@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import db from '../../config/db.js';
 import { ensureProfileSchema } from '../../services/profileSchema.js';
 import { upsertUserGst, legalNameSetClause } from '../../services/userGstService.js';
+import { lookupIndianPincode } from '../../services/pincodeLookupService.js';
 import {
   ValidationError,
   normalizeIndianPhone,
@@ -461,6 +462,34 @@ export const saveGstProfile = async (req, res) => {
     return res.json({ success: true, message: 'GST Profile saved successfully.', gstProfile });
   } catch (err) {
     return handleError(res, err, 'Save GST Profile Error', 'Failed to save GST profile.');
+  }
+};
+
+// Public PIN code lookup (proxies India Post API with caching & prefix fallback)
+export const lookupPincode = async (req, res) => {
+  try {
+    const result = await lookupIndianPincode(req.params.pincode);
+    if (!result.validFormat) {
+      return res.status(400).json({
+        success: false,
+        message: 'Enter a valid 6-digit Indian PIN code.',
+      });
+    }
+    if (!result.found) {
+      return res.status(404).json({
+        success: false,
+        message: 'No post office found for this PIN code.',
+      });
+    }
+    return res.json({
+      success: true,
+      pincode: result.pincode,
+      city: result.city,
+      state: result.state,
+      source: result.source,
+    });
+  } catch (err) {
+    return handleError(res, err, 'Pincode Lookup Error', 'Failed to look up PIN code.');
   }
 };
 
