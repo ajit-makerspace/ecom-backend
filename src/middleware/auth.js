@@ -40,35 +40,17 @@ export async function authenticateToken(req, res, next) {
 
       const adminUser = rows[0];
 
-      // Ensure a matching customer record in `users` exists for cart/wishlist/orders foreign key compatibility
-      let customerId = adminUser.id;
-      let { rows: userRows } = await db.query(
-        'SELECT id, email, first_name, last_name, phone, role, status FROM users WHERE LOWER(email) = LOWER($1)',
+      // Admin accounts stay in `admin_users` only; never auto-insert into `users`.
+      // If this admin also has a separate customer account, resolve its `users.id` read-only.
+      const { rows: userRows } = await db.query(
+        'SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
         [adminUser.email]
       );
-      if (userRows.length === 0) {
-        try {
-          const insertUser = await db.query(
-            `INSERT INTO users (id, email, password_hash, first_name, last_name, phone, status, role, created_at, updated_at)
-             VALUES ($1, $2, 'LINKED_ADMIN', $3, $4, $5, 1, 1, NOW(), NOW())
-             RETURNING id, email, first_name, last_name, phone, role, status`,
-            [adminUser.id, adminUser.email, adminUser.first_name || 'Admin', adminUser.last_name || 'User', '']
-          );
-          userRows = insertUser.rows;
-        } catch (_) {
-          // If insert with adminUser.id conflicted, fetch existing by email
-          const retryUser = await db.query('SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [adminUser.email]);
-          userRows = retryUser.rows;
-        }
-      }
-      if (userRows.length > 0) {
-        customerId = userRows[0].id;
-      }
 
       req.user = {
         ...adminUser,
         id: adminUser.id, // primary ID for admin controllers (getMe, updateMe)
-        customerId: customerId, // valid users.id for user tables (carts, wishlists, orders)
+        customerId: userRows[0]?.id || null, // only set if a real customer row already exists
         adminId: adminUser.id,
         roleName: USER_TYPES[adminUser.user_type] || 'SUPER_ADMIN',
         permissions: ROLE_PERMISSIONS[adminUser.user_type] || ['all'],
@@ -124,27 +106,18 @@ export async function optionalAuth(req, res, next) {
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
 
-    // Case A: Admin User visiting storefront endpoints
+    // Case A: Admin User visiting storefront endpoints (read-only customer lookup; never auto-create in `users`)
     if (isAdminPanelToken(decoded)) {
       const { rows: adminRows } = await db.query(
-        'SELECT id, email, first_name, last_name, phone, user_type, status FROM admin_users WHERE id = $1',
+        'SELECT id, email, user_type, status FROM admin_users WHERE id = $1',
         [decoded.id]
       );
       if (adminRows.length > 0 && adminRows[0].status === 1) {
         const adminUser = adminRows[0];
-        let { rows: userRows } = await db.query(
-          'SELECT id, email, first_name, last_name, phone, role, status FROM users WHERE LOWER(email) = LOWER($1)',
+        const { rows: userRows } = await db.query(
+          'SELECT id, email, first_name, last_name, phone, role, status FROM users WHERE LOWER(email) = LOWER($1) AND deleted_at IS NULL LIMIT 1',
           [adminUser.email]
         );
-        if (userRows.length === 0) {
-          const insertUser = await db.query(
-            `INSERT INTO users (email, password_hash, first_name, last_name, phone, status, role, created_at, updated_at)
-             VALUES ($1, 'LINKED_ADMIN', $2, $3, $4, 1, 1, NOW(), NOW())
-             RETURNING id, email, first_name, last_name, phone, role, status`,
-            [adminUser.email, adminUser.first_name || 'Admin', adminUser.last_name || 'User', adminUser.phone || '']
-          );
-          userRows = insertUser.rows;
-        }
         if (userRows.length > 0) {
           req.user = {
             ...userRows[0],
@@ -155,6 +128,8 @@ export async function optionalAuth(req, res, next) {
           };
           return next();
         }
+        req.user = null;
+        return next();
       }
     }
 
